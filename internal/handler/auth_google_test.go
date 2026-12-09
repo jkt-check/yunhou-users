@@ -594,6 +594,40 @@ func TestGoogleOAuth_Callback_UpstreamAndAuthErrors(t *testing.T) {
 			t.Errorf("status = %d, want 500", w.Code)
 		}
 	})
+
+	t.Run("inactive app redirects with reason=app_disabled before calling Google upstream", func(t *testing.T) {
+		upstreamCalls := 0
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		inactiveApp := googleAppWithOAuth(cbURL)
+		inactiveApp.IsActive = false
+
+		svc := service.NewGoogleOAuthService(googleTestSecret)
+		svc.SetAccessTokenURL(upstream.URL + "/token")
+		svc.SetUserInfoURL(upstream.URL + "/userinfo")
+		engine := gin.New()
+		RegisterGoogleOAuthRoutes(engine.Group("/auth/google"), svc, &stubAppLoader{app: inactiveApp}, &googleStubAuthSvc{})
+
+		state := googleCallbackStateFor(t, svc, "yundian", 0, []string{cbURL}, time.Now())
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/auth/google/callback?app_id=yundian&code=c&state="+state, nil))
+
+		if w.Code != http.StatusFound {
+			t.Fatalf("status = %d, want 302; body = %s", w.Code, w.Body.String())
+		}
+		if upstreamCalls != 0 {
+			t.Errorf("expected 0 upstream calls for inactive app, got %d", upstreamCalls)
+		}
+		parsed, _ := url.Parse(w.Header().Get("Location"))
+		frag, _ := url.ParseQuery(parsed.Fragment)
+		if frag.Get("error") != "auth_failed" || frag.Get("reason") != "app_disabled" {
+			t.Errorf("fragment = %v, want error=auth_failed&reason=app_disabled", frag)
+		}
+	})
 }
 
 func TestValidateGoogleOAuthConfig(t *testing.T) {

@@ -488,3 +488,47 @@ func TestGoogleOAuthService_FetchGoogleProfile(t *testing.T) {
 		}
 	})
 }
+
+func TestGoogleOAuthService_CrossProviderStateRejected(t *testing.T) {
+	util.ClearSeenNonces()
+	t.Cleanup(util.ClearSeenNonces)
+
+	secret := newGoogleTestSecret()
+	ghSvc := NewGitHubOAuthService(secret)
+	googleSvc := NewGoogleOAuthService(secret)
+	now := time.Now()
+
+	ghURL, err := ghSvc.BuildAuthorizeURL("intl-website", &model.GitHubOAuthConfig{
+		ClientID:     "gh-cid",
+		ClientSecret: "gh-sec",
+		CallbackURLs: []string{"https://yunhou.ai/auth/callback"},
+	}, 0, now)
+	if err != nil {
+		t.Fatalf("build github authorize url: %v", err)
+	}
+	ghParsed, err := url.Parse(ghURL)
+	if err != nil {
+		t.Fatalf("parse github url: %v", err)
+	}
+	ghState := ghParsed.Query().Get("state")
+	if _, err := googleSvc.VerifyCallbackState(ghState, "intl-website", now); !errors.Is(err, util.ErrInvalidState) {
+		t.Errorf("google VerifyCallbackState accepted github state: err = %v, want util.ErrInvalidState", err)
+	}
+
+	googleURL, err := googleSvc.BuildAuthorizeURL("intl-website", &model.GoogleOAuthConfig{
+		ClientID:     "gg-cid",
+		ClientSecret: "gg-sec",
+		CallbackURLs: []string{"https://yunhou.ai/auth/callback/google"},
+	}, 0, now)
+	if err != nil {
+		t.Fatalf("build google authorize url: %v", err)
+	}
+	googleParsed, err := url.Parse(googleURL)
+	if err != nil {
+		t.Fatalf("parse google url: %v", err)
+	}
+	googleState := googleParsed.Query().Get("state")
+	if _, err := ghSvc.VerifyCallbackState(googleState, "intl-website", now); !errors.Is(err, util.ErrInvalidState) {
+		t.Errorf("github VerifyCallbackState accepted google state: err = %v, want util.ErrInvalidState", err)
+	}
+}

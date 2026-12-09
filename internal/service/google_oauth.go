@@ -91,6 +91,16 @@ func (s *GoogleOAuthService) SetAccessTokenURL(u string) { s.accessTokenURL = u 
 // SetUserInfoURL overrides the upstream OIDC userinfo endpoint (tests).
 func (s *GoogleOAuthService) SetUserInfoURL(u string) { s.userInfoURL = u }
 
+// googleStateAppBinding domain-separates Google OAuth state MACs from
+// GitHub/WeChat states issued for the same app_id (e.g. intl-website),
+// preventing cross-provider state replay without changing the shared wire format.
+func googleStateAppBinding(appID string) string {
+	if appID == "" {
+		return ""
+	}
+	return "google:" + appID
+}
+
 // BuildAuthorizeURL assembles the upstream Google OAuth 2.0 authorize URL
 // with an HMAC-signed state token binding (appID, callbackIndex).
 func (s *GoogleOAuthService) BuildAuthorizeURL(appID string, cfg *model.GoogleOAuthConfig, callbackIndex int, now time.Time) (string, error) {
@@ -102,7 +112,7 @@ func (s *GoogleOAuthService) BuildAuthorizeURL(appID string, cfg *model.GoogleOA
 	}
 	redirectURI := cfg.CallbackURLs[callbackIndex]
 
-	state, err := util.IssueOAuthState(s.stateSecret, appID, callbackIndex, now)
+	state, err := util.IssueOAuthState(s.stateSecret, googleStateAppBinding(appID), callbackIndex, now)
 	if err != nil {
 		return "", fmt.Errorf("issue state: %w", err)
 	}
@@ -120,7 +130,7 @@ func (s *GoogleOAuthService) BuildAuthorizeURL(appID string, cfg *model.GoogleOA
 // VerifyCallbackState verifies the HMAC state echoed on /auth/google/callback
 // and returns the bound callbackIndex.
 func (s *GoogleOAuthService) VerifyCallbackState(state, expectedAppID string, now time.Time) (int, error) {
-	return util.VerifyOAuthState(s.stateSecret, state, expectedAppID, now)
+	return util.VerifyOAuthState(s.stateSecret, state, googleStateAppBinding(expectedAppID), now)
 }
 
 // ExchangeCode exchanges an authorization code at Google's token endpoint

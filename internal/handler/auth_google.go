@@ -150,6 +150,11 @@ func (d *googleOAuthDeps) Callback(c *gin.Context) {
 		return
 	}
 	redirectURI := cfg.CallbackURLs[verifiedIdx]
+	if !app.IsActive {
+		log.Printf("google oauth callback: app %q inactive", appID)
+		c.Redirect(http.StatusFound, redirectWithErrorFragment(redirectURI, "auth_failed", "app_disabled"))
+		return
+	}
 
 	accessToken, err := d.svc.ExchangeCode(c.Request.Context(), cfg, code, redirectURI)
 	if err != nil {

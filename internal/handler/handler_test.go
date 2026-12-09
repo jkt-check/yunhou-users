@@ -1352,7 +1352,7 @@ func TestAppHandler_GetApp(t *testing.T) {
 	})
 
 	t.Run("response redacts provider secrets", func(t *testing.T) {
-		cfg := `{"payment_providers":{"paypal":{"client_id":"cid","client_secret":"RAW-PP-SECRET","webhook_id":"W","mode":"live"},"wechat_pay":{"mch_id":"m","api_v3_key":"RAW-APIV3-KEY","cert_path":"c","key_path":"k","notify_url":"n"}},"oauth_providers":{"github":{"client_id":"g","client_secret":"RAW-GH-SECRET","callback_urls":["https://x/cb"]},"wechat":{"app_id":"wx0123456789abcdef","app_secret":"RAW-WX-SECRET","callback_urls":["https://x/cb"]}}}`
+		cfg := `{"payment_providers":{"paypal":{"client_id":"cid","client_secret":"RAW-PP-SECRET","webhook_id":"W","mode":"live"},"wechat_pay":{"mch_id":"m","api_v3_key":"RAW-APIV3-KEY","cert_path":"c","key_path":"k","notify_url":"n"}},"oauth_providers":{"github":{"client_id":"g","client_secret":"RAW-GH-SECRET","callback_urls":["https://x/cb"]},"google":{"client_id":"gid","client_secret":"RAW-GOOGLE-SECRET","callback_urls":["https://x/go"]},"wechat":{"app_id":"wx0123456789abcdef","app_secret":"RAW-WX-SECRET","callback_urls":["https://x/cb"]}}}`
 		apps := []model.App{{AppID: "yundian", Name: "Yundian", Config: json.RawMessage(cfg)}}
 		appRepo := &mockAppRepo{apps: apps}
 		handler := NewAppHandler(appRepo, nil, nil)
@@ -1368,7 +1368,7 @@ func TestAppHandler_GetApp(t *testing.T) {
 			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 		}
 		body := w.Body.String()
-		for _, raw := range []string{"RAW-PP-SECRET", "RAW-APIV3-KEY", "RAW-GH-SECRET", "RAW-WX-SECRET"} {
+		for _, raw := range []string{"RAW-PP-SECRET", "RAW-APIV3-KEY", "RAW-GH-SECRET", "RAW-GOOGLE-SECRET", "RAW-WX-SECRET"} {
 			if strings.Contains(body, raw) {
 				t.Errorf("response leaked provider secret %q: %s", raw, body)
 			}
@@ -1377,7 +1377,7 @@ func TestAppHandler_GetApp(t *testing.T) {
 			t.Errorf("response missing redaction marker %q: %s", redactedSecret, body)
 		}
 		// Public, non-secret fields must survive redaction.
-		if !strings.Contains(body, "cid") {
+		if !strings.Contains(body, "cid") || !strings.Contains(body, "gid") {
 			t.Errorf("response lost non-secret config fields: %s", body)
 		}
 	})

@@ -73,13 +73,13 @@ func TestAppHandler_UpdateApp_PreservesMaskedSecret(t *testing.T) {
 		t.Errorf("stored client_secret = %v, want the original secret preserved (sentinel must not be persisted)", got)
 	}
 
-	// Same preservation for the other three masked-secret fields.
+	// Same preservation for the other four masked-secret fields (including google).
 	appRepo = &mockAppRepo{apps: []model.App{{
 		AppID:  "site",
 		Name:   "Site",
-		Config: json.RawMessage(`{"payment_providers":{"wechat_pay":{"api_v3_key":"wechatpay-real-key-32bytes-pad!!"}},"oauth_providers":{"github":{"client_id":"g","client_secret":"gh-real-secret","callback_urls":["https://x.example/cb"]},"wechat":{"app_id":"wx0123456789abcdef","app_secret":"wx-real-secret-32byte-pad-000001","callback_urls":["https://x.example/cb"]}}}`),
+		Config: json.RawMessage(`{"payment_providers":{"wechat_pay":{"api_v3_key":"wechatpay-real-key-32bytes-pad!!"}},"oauth_providers":{"github":{"client_id":"g","client_secret":"gh-real-secret","callback_urls":["https://x.example/cb"]},"google":{"client_id":"gid","client_secret":"google-real-secret","callback_urls":["https://x.example/go"]},"wechat":{"app_id":"wx0123456789abcdef","app_secret":"wx-real-secret-32byte-pad-000001","callback_urls":["https://x.example/cb"]}}}`),
 	}}}
-	body = `{"config":{"payment_providers":{"wechat_pay":{"api_v3_key":"***"}},"oauth_providers":{"github":{"client_id":"g","client_secret":"***","callback_urls":["https://x.example/cb"]},"wechat":{"app_id":"wx0123456789abcdef","app_secret":"***","callback_urls":["https://x.example/cb"]}}}}`
+	body = `{"config":{"payment_providers":{"wechat_pay":{"api_v3_key":"***"}},"oauth_providers":{"github":{"client_id":"g","client_secret":"***","callback_urls":["https://x.example/cb"]},"google":{"client_id":"gid","client_secret":"***","callback_urls":["https://x.example/go"]},"wechat":{"app_id":"wx0123456789abcdef","app_secret":"***","callback_urls":["https://x.example/cb"]}}}}`
 	code, stored = updateAppConfig(t, appRepo, "site", body)
 	if code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", code)
@@ -89,6 +89,9 @@ func TestAppHandler_UpdateApp_PreservesMaskedSecret(t *testing.T) {
 	}
 	if got := storedConfigField(t, stored, "oauth_providers", "github", "client_secret"); got != "gh-real-secret" {
 		t.Errorf("stored github client_secret = %v, want preserved", got)
+	}
+	if got := storedConfigField(t, stored, "oauth_providers", "google", "client_secret"); got != "google-real-secret" {
+		t.Errorf("stored google client_secret = %v, want preserved", got)
 	}
 	if got := storedConfigField(t, stored, "oauth_providers", "wechat", "app_secret"); got != "wx-real-secret-32byte-pad-000001" {
 		t.Errorf("stored wechat app_secret = %v, want preserved", got)
@@ -177,4 +180,44 @@ func TestAppHandler_CreateApp_RejectsMaskedSentinel(t *testing.T) {
 	if len(appRepo.apps) != 0 {
 		t.Errorf("rejected create must not persist an app; got %d", len(appRepo.apps))
 	}
+}
+
+func TestAppHandler_GoogleOAuthSentinelRejectedWhenUnstored(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("create rejects masked sentinel on google client_secret", func(t *testing.T) {
+		appRepo := &mockAppRepo{}
+		h := NewAppHandler(appRepo, nil, nil)
+		router := gin.New()
+		router.POST("/apps", withCallerApp("creator"), h.CreateApp)
+
+		body := `{"app_id":"site","name":"Site","config":{"oauth_providers":{"google":{"client_id":"gid","client_secret":"***","callback_urls":["https://x.example/go"]}}}}`
+		req := httptest.NewRequest(http.MethodPost, "/apps", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
+		}
+		if len(appRepo.apps) != 0 {
+			t.Errorf("rejected create must not persist an app; got %d", len(appRepo.apps))
+		}
+	})
+
+	t.Run("update rejects masked sentinel when no stored google secret exists", func(t *testing.T) {
+		appRepo := &mockAppRepo{apps: []model.App{{
+			AppID:  "site",
+			Name:   "Site",
+			Config: json.RawMessage(`{"brand":{"name":"Site"}}`),
+		}}}
+		body := `{"config":{"oauth_providers":{"google":{"client_id":"gid","client_secret":"***","callback_urls":["https://x.example/go"]}}}}`
+		code, stored := updateAppConfig(t, appRepo, "site", body)
+		if code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", code)
+		}
+		if bytes.Contains(stored, []byte("google")) {
+			t.Errorf("rejected PATCH must not persist google config; stored = %s", stored)
+		}
+	})
 }

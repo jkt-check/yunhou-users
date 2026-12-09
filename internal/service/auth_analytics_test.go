@@ -157,6 +157,79 @@ func TestAuthService_Analytics_SignupCompleted(t *testing.T) {
 			t.Error("trial grant must still happen with nil emitter")
 		}
 	})
+
+	t.Run("new google user emits exactly one signup_completed", func(t *testing.T) {
+		t.Parallel()
+		ur, sir, pr, sr, ssr, ar := newAuthMocks()
+		ar.seedActive("yundian", "云店")
+		seedTrialPlanForAnalytics(pr)
+		rec := &recordingAnalytics{env: "production"}
+		svc := NewAuthService(ur, sir, pr, sr, ssr, ar, newTokenServiceWithMocks(ssr, sr))
+		svc.SetAnalytics(rec)
+
+		resp, err := svc.LoginWithProfile(ctx, LoginWithProfileRequest{
+			Profile: &ProviderUserInfo{Provider: "google", ProviderUID: "google_sub-1", Email: "g@x.com"},
+			AppID:   "yundian",
+		})
+		if err != nil {
+			t.Fatalf("LoginWithProfile: %v", err)
+		}
+
+		var signups []analytics.Event
+		for _, e := range rec.events() {
+			if e.Name == "signup_completed" {
+				signups = append(signups, e)
+			}
+		}
+		if len(signups) != 1 {
+			t.Fatalf("signup_completed count = %d, want 1 (all events: %+v)", len(signups), rec.events())
+		}
+		evt := signups[0]
+		if evt.DistinctID != resp.User.ID {
+			t.Errorf("distinct_id = %q, want %q", evt.DistinctID, resp.User.ID)
+		}
+		for k, want := range map[string]any{
+			"region":        "intl",
+			"auth_provider": "google",
+			"app_id":        "yundian",
+			"environment":   "production",
+		} {
+			if evt.Properties[k] != want {
+				t.Errorf("properties[%q] = %v, want %v", k, evt.Properties[k], want)
+			}
+		}
+	})
+
+	t.Run("google email-merge into existing github user emits no signup or trial event", func(t *testing.T) {
+		t.Parallel()
+		ur, sir, pr, sr, ssr, ar := newAuthMocks()
+		ar.seedActive("yundian", "云店")
+		seedTrialPlanForAnalytics(pr)
+		email := "alice@example.com"
+		ur.users["user-gh"] = &model.User{ID: "user-gh", Status: "active", Email: &email}
+		if err := sir.Create(ctx, &model.SocialIdentity{
+			ID: "ident-gh", UserID: "user-gh", Provider: "github", ProviderUID: "gh-alice", Email: &email,
+		}); err != nil {
+			t.Fatalf("seed identity: %v", err)
+		}
+		rec := &recordingAnalytics{env: "production"}
+		svc := NewAuthService(ur, sir, pr, sr, ssr, ar, newTokenServiceWithMocks(ssr, sr))
+		svc.SetAnalytics(rec)
+
+		resp, err := svc.LoginWithProfile(ctx, LoginWithProfileRequest{
+			Profile: &ProviderUserInfo{Provider: "google", ProviderUID: "google_alice-sub", Email: "alice@example.com"},
+			AppID:   "yundian",
+		})
+		if err != nil {
+			t.Fatalf("LoginWithProfile: %v", err)
+		}
+		if resp.User.ID != "user-gh" {
+			t.Errorf("expected email-merge into user-gh, got %q", resp.User.ID)
+		}
+		if n := len(rec.events()); n != 0 {
+			t.Fatalf("email-merge login emitted %d events, want 0: %+v", n, rec.events())
+		}
+	})
 }
 
 func TestAuthService_Analytics_TrialStarted(t *testing.T) {
@@ -240,6 +313,40 @@ func TestAuthService_Analytics_TrialStarted(t *testing.T) {
 			if e.Name == "trial_started" {
 				t.Fatalf("existing user emitted trial_started: %+v", e)
 			}
+		}
+	})
+
+	t.Run("new google user emits trial_started matching the granted sub", func(t *testing.T) {
+		t.Parallel()
+		ur, sir, pr, sr, ssr, ar := newAuthMocks()
+		ar.seedActive("yundian", "云店")
+		seedTrialPlanForAnalytics(pr)
+		rec := &recordingAnalytics{env: "staging"}
+		svc := NewAuthService(ur, sir, pr, sr, ssr, ar, newTokenServiceWithMocks(ssr, sr))
+		svc.SetAnalytics(rec)
+
+		resp, err := svc.LoginWithProfile(ctx, LoginWithProfileRequest{
+			Profile: &ProviderUserInfo{Provider: "google", ProviderUID: "google_trial-1", Email: "gt@x.com"},
+			AppID:   "yundian",
+		})
+		if err != nil {
+			t.Fatalf("LoginWithProfile: %v", err)
+		}
+		sub := sr.byUserID[resp.User.ID]
+		if sub == nil {
+			t.Fatal("expected a trial subscription row")
+		}
+		var trials []analytics.Event
+		for _, e := range rec.events() {
+			if e.Name == "trial_started" {
+				trials = append(trials, e)
+			}
+		}
+		if len(trials) != 1 {
+			t.Fatalf("trial_started count = %d, want 1 (all events: %+v)", len(trials), rec.events())
+		}
+		if trials[0].Properties["region"] != "intl" || trials[0].Properties["plan_id"] != sub.PlanID {
+			t.Errorf("unexpected trial_started properties: %+v", trials[0].Properties)
 		}
 	})
 }

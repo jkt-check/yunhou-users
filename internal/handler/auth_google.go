@@ -47,7 +47,7 @@ func (d *googleOAuthDeps) Redirect(c *gin.Context) {
 	}
 
 	app, err := d.appRepo.FindByID(c.Request.Context(), appID)
-	if err != nil {
+	if err != nil || app == nil {
 		log.Printf("google oauth redirect: find app %q: %v", appID, err)
 		c.JSON(http.StatusNotFound, gin.H{"code": 404, "message": "app not found"})
 		return
@@ -129,7 +129,7 @@ func (d *googleOAuthDeps) Callback(c *gin.Context) {
 	}
 
 	app, err := d.appRepo.FindByID(c.Request.Context(), appID)
-	if err != nil {
+	if err != nil || app == nil {
 		log.Printf("google oauth callback: find app %q: %v", appID, err)
 		c.JSON(http.StatusNotFound, gin.H{"code": 404, "message": "app not found"})
 		return
@@ -205,7 +205,7 @@ func lookupGoogleConfig(app *model.App, redirectURI string) (cfg *model.GoogleOA
 		return nil, 0, service.ErrGoogleNotConfigured
 	}
 	cfg = ac.OAuthProviders.Google
-	if len(cfg.CallbackURLs) == 0 {
+	if cfg.ClientID == "" || cfg.ClientSecret == "" || len(cfg.CallbackURLs) == 0 {
 		return nil, 0, service.ErrGoogleNotConfigured
 	}
 	if redirectURI == "" {

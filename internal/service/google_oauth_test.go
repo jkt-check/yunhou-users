@@ -113,6 +113,27 @@ func TestGoogleOAuthService_BuildAuthorizeURL_ValidationErrors(t *testing.T) {
 			t.Error("expected error when state secret is empty")
 		}
 	})
+
+	t.Run("SetAuthorizeURL and SetHTTPClient(nil) handling", func(t *testing.T) {
+		cfg := &model.GoogleOAuthConfig{
+			ClientID:     "cid",
+			ClientSecret: "sec",
+			CallbackURLs: []string{"https://a"},
+		}
+		s := NewGoogleOAuthService(newGoogleTestSecret())
+		s.SetAuthorizeURL("https://auth.example.test/oauth2")
+		s.SetHTTPClient(nil)
+		if s.httpClient == nil {
+			t.Fatal("SetHTTPClient(nil) cleared httpClient")
+		}
+		u, err := s.BuildAuthorizeURL("yundian", cfg, 0, now)
+		if err != nil {
+			t.Fatalf("BuildAuthorizeURL with SetAuthorizeURL: %v", err)
+		}
+		if !strings.HasPrefix(u, "https://auth.example.test/oauth2?") {
+			t.Errorf("authorize URL = %q, want prefix https://auth.example.test/oauth2?", u)
+		}
+	})
 }
 
 func TestGoogleOAuthService_VerifyCallbackState(t *testing.T) {
@@ -232,19 +253,35 @@ func TestGoogleOAuthService_ExchangeCode(t *testing.T) {
 		}
 	})
 
-	t.Run("non-2xx status 400 and 500 HTML", func(t *testing.T) {
-		for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(status)
-				w.Write([]byte("<html>error</html>"))
-			}))
-			svc := NewGoogleOAuthService(newGoogleTestSecret())
-			svc.SetAccessTokenURL(srv.URL)
-			_, err := svc.ExchangeCode(context.Background(), cfg, "c", cfg.CallbackURLs[0])
-			srv.Close()
-			if !errors.Is(err, ErrGoogleUpstream) {
-				t.Errorf("status %d: err = %v, want ErrGoogleUpstream", status, err)
-			}
+	t.Run("non-2xx status 400 JSON error code and 500 HTML", func(t *testing.T) {
+		srvJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":"redirect_uri_mismatch","error_description":"sensitive raw details"}`))
+		}))
+		svc := NewGoogleOAuthService(newGoogleTestSecret())
+		svc.SetAccessTokenURL(srvJSON.URL)
+		_, err := svc.ExchangeCode(context.Background(), cfg, "c", cfg.CallbackURLs[0])
+		srvJSON.Close()
+		if !errors.Is(err, ErrGoogleUpstream) {
+			t.Fatalf("status 400 JSON: err = %v, want ErrGoogleUpstream", err)
+		}
+		if !strings.Contains(err.Error(), "redirect_uri_mismatch") || strings.Contains(err.Error(), "sensitive raw details") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+
+		srvHTML := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte("<html>secret-html-body</html>"))
+		}))
+		svc.SetAccessTokenURL(srvHTML.URL)
+		_, err = svc.ExchangeCode(context.Background(), cfg, "c", cfg.CallbackURLs[0])
+		srvHTML.Close()
+		if !errors.Is(err, ErrGoogleUpstream) {
+			t.Fatalf("status 500 HTML: err = %v, want ErrGoogleUpstream", err)
+		}
+		if strings.Contains(err.Error(), "secret-html-body") {
+			t.Errorf("HTML body leaked into error: %v", err)
 		}
 	})
 

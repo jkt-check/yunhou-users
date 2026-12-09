@@ -2254,7 +2254,7 @@ BFF 在前端读 `window.location.hash` 解析参数。**fragment 不会被浏�
 
 ### Google OAuth 登录流程（仅国际版）
 
-> **设计原则**：与 GitHub / WeChat 流程同构——`client_secret`、换回的 Google `access_token` 由 yunhou 持有并使用，BFF 不接触任何长期秘密。Google 登录仅在国际版（`intl`）启用，国内版（`cn`）不配置 `oauth_providers.google` 即可（请求自动返回 404）。
+> **设计原则**：与 GitHub / WeChat 流程同构——`client_secret`、换回的 Google `access_token` 由 yunhou 持有并使用，BFF 不接触任何长期秘密。Google 登录仅在国际版（`intl`）启用，国内版（`cn`）不配置 `oauth_providers.google` 即可（请求自动返回 404）。完整的 Website / BFF / Kaya 桌面端跨仓改造细节请参见 [google-oauth-integration-handoff.md](./api/google-oauth-integration-handoff.md)。
 
 #### 配置（运营侧）
 
@@ -2268,8 +2268,8 @@ BFF 在前端读 `window.location.hash` 解析参数。**fragment 不会被浏�
          "client_id": "1234567890-xxx.apps.googleusercontent.com",
          "client_secret": "<GOCSPX-... server-side only>",
          "callback_urls": [
-           "https://yundian.com/auth/google/callback",
-           "https://yundian.com/mobile/auth/google/callback"
+           "https://yunhou.ai/auth/callback/google",
+           "https://yunhou.ai/auth/kaya-bridge/google"
          ]
        }
      }
@@ -2340,7 +2340,7 @@ Google 授权回调入口。**不需要鉴权**，但 `state` 必须有效。
 
 成功后 302 跳回 BFF 的 `redirect_uri`，将 yunhou JWT 放在 URL fragment 中：
 ```text
-https://yundian.com/auth/google/callback#token=<yunhou_access>&refresh_token=<yunhou_refresh>&user_id=<uuid>&has_access=<bool>
+https://yunhou.ai/auth/callback/google#token=<yunhou_access>&refresh_token=<yunhou_refresh>&user_id=<uuid>&has_access=<bool>
 ```
 
 **错误响应（BFF fragment 路径，302 跳转）**：

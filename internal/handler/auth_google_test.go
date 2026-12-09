@@ -163,6 +163,22 @@ func TestGoogleOAuth_Redirect_Errors(t *testing.T) {
 			wantCode: http.StatusNotFound,
 		},
 		{
+			name:     "app loader returns nil app without error",
+			appRepo:  &stubAppLoader{app: nil, err: nil},
+			url:      "/auth/google/redirect?app_id=missing&redirect_uri=https%3A%2F%2Fx.example%2Fcb",
+			wantCode: http.StatusNotFound,
+		},
+		{
+			name: "incomplete google config (missing client_secret) returns 404",
+			appRepo: &stubAppLoader{app: &model.App{
+				AppID:    "yundian",
+				IsActive: true,
+				Config:   json.RawMessage(`{"oauth_providers":{"google":{"client_id":"cid","callback_urls":["https://x.example/cb"]}}}`),
+			}},
+			url:      "/auth/google/redirect?app_id=yundian&redirect_uri=https%3A%2F%2Fx.example%2Fcb",
+			wantCode: http.StatusNotFound,
+		},
+		{
 			name: "inactive app returns 404 anti-enumeration",
 			appRepo: &stubAppLoader{app: func() *model.App {
 				a := googleAppWithOAuth("https://x.example/cb")
@@ -424,6 +440,31 @@ func TestGoogleOAuth_Callback_ValidationAndConfigErrors(t *testing.T) {
 		eng4.ServeHTTP(w4, httptest.NewRequest(http.MethodGet, "/auth/google/callback?app_id=yundian&code=c&state="+s4, nil))
 		if w4.Code != http.StatusBadRequest {
 			t.Errorf("out-of-bounds index status = %d, want 400", w4.Code)
+		}
+
+		// App loader returns (nil, nil) -> 404 without panic
+		s5 := googleCallbackStateFor(t, svc, "yundian", 0, []string{"https://a"}, now)
+		eng5 := gin.New()
+		RegisterGoogleOAuthRoutes(eng5.Group("/auth/google"), svc, &stubAppLoader{app: nil, err: nil}, &googleStubAuthSvc{})
+		w5 := httptest.NewRecorder()
+		eng5.ServeHTTP(w5, httptest.NewRequest(http.MethodGet, "/auth/google/callback?app_id=yundian&code=c&state="+s5, nil))
+		if w5.Code != http.StatusNotFound {
+			t.Errorf("nil app without err status = %d, want 404", w5.Code)
+		}
+
+		// Incomplete google config (missing client_secret) -> 404
+		s6 := googleCallbackStateFor(t, svc, "yundian", 0, []string{"https://a"}, now)
+		eng6 := gin.New()
+		incompleteApp := &model.App{
+			AppID:    "yundian",
+			IsActive: true,
+			Config:   json.RawMessage(`{"oauth_providers":{"google":{"client_id":"cid","callback_urls":["https://a"]}}}`),
+		}
+		RegisterGoogleOAuthRoutes(eng6.Group("/auth/google"), svc, &stubAppLoader{app: incompleteApp}, &googleStubAuthSvc{})
+		w6 := httptest.NewRecorder()
+		eng6.ServeHTTP(w6, httptest.NewRequest(http.MethodGet, "/auth/google/callback?app_id=yundian&code=c&state="+s6, nil))
+		if w6.Code != http.StatusNotFound {
+			t.Errorf("incomplete config status = %d, want 404", w6.Code)
 		}
 	})
 }

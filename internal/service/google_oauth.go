@@ -76,7 +76,11 @@ func NewGoogleOAuthService(stateSecret string) *GoogleOAuthService {
 }
 
 // SetHTTPClient overrides the HTTP client used for upstream calls (tests).
-func (s *GoogleOAuthService) SetHTTPClient(c *http.Client) { s.httpClient = c }
+func (s *GoogleOAuthService) SetHTTPClient(c *http.Client) {
+	if c != nil {
+		s.httpClient = c
+	}
+}
 
 // SetAuthorizeURL overrides the upstream authorize endpoint (tests).
 func (s *GoogleOAuthService) SetAuthorizeURL(u string) { s.authorizeURL = u }
@@ -151,7 +155,16 @@ func (s *GoogleOAuthService) ExchangeCode(ctx context.Context, cfg *model.Google
 	defer resp.Body.Close()
 
 	// Check status before JSON decoding so HTML 5xx errors don't surface as decode noise.
+	// For JSON 4xx errors (e.g. invalid_grant, redirect_uri_mismatch), surface only the
+	// short `error` code to aid operator diagnostics without logging raw upstream payloads.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024))
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(errSnippet, &errBody) == nil && strings.TrimSpace(errBody.Error) != "" {
+			return "", fmt.Errorf("%w: access_token endpoint returned %d (%s)", ErrGoogleUpstream, resp.StatusCode, strings.TrimSpace(errBody.Error))
+		}
 		return "", fmt.Errorf("%w: access_token endpoint returned %d", ErrGoogleUpstream, resp.StatusCode)
 	}
 

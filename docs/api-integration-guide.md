@@ -4,7 +4,7 @@
 
 ## 概述
 
-Yunhou Users 是一个共享用户管理 API，所有接入的应用共享同一套用户身份——每个用户只需一个账号即可使用所有接入应用。系统支持两种 OAuth 重定向登录：GitHub OAuth 和 WeChat Open Platform 网站应用（扫码登录）。`POST /auth/login` 已下线，所有登录必须走下方对应的重定向流程。
+Yunhou Users 是一个共享用户管理 API，所有接入的应用共享同一套用户身份——每个用户只需一个账号即可使用所有接入应用。系统支持三种 OAuth 重定向登录：GitHub OAuth、Google OAuth 2.0（仅国际版）和 WeChat Open Platform 网站应用（扫码登录）。`POST /auth/login` 已下线，所有登录必须走下方对应的重定向流程。
 
 核心概念：
 - **Plan（订阅计划）**：定义商业属性与可访问的 App 列表。Plan ID 由运营侧自由定义（例：`monthly` / `quarterly` / `yearly`）
@@ -25,7 +25,7 @@ Yunhou Users 是一个共享用户管理 API，所有接入的应用共享同一
 
 用户在你的应用中点击登录后：
 
-1. 前端引导用户完成 GitHub 或 WeChat OAuth 重定向流程。
+1. 前端引导用户完成 GitHub、Google（国际版）或 WeChat OAuth 重定向流程。
 2. 成功时 Yunhou 返回 HTTP 302，跳转到白名单中的 BFF `redirect_uri`，凭据位于 URL fragment：
 
 ```text
@@ -2252,6 +2252,120 @@ BFF 在前端读 `window.location.hash` 解析参数。**fragment 不会被浏�
 
 ---
 
+### Google OAuth 登录流程（仅国际版）
+
+> **设计原则**：与 GitHub / WeChat 流程同构——`client_secret`、换回的 Google `access_token` 由 yunhou 持有并使用，BFF 不接触任何长期秘密。Google 登录仅在国际版（`intl`）启用，国内版（`cn`）不配置 `oauth_providers.google` 即可（请求自动返回 404）。完整的 Website / BFF / Kaya 桌面端跨仓改造细节请参见 [google-oauth-integration-handoff.md](./api/google-oauth-integration-handoff.md)。
+
+#### 配置（运营侧）
+
+1. 在 Google Cloud Console（Google Auth Platform）配置 External OAuth Consent Screen（scope 仅需基础 `openid`、`email`、`profile`），创建 **Web application** 类型的 OAuth 2.0 Client ID，并将 BFF 回调地址登记到 **Authorized redirect URIs**。
+2. 把 `client_id`、`client_secret` 和 `callback_urls` 写入 `apps.config.oauth_providers.google`（`PATCH /admin/apps/:id`）：
+
+   ```json
+   {
+     "oauth_providers": {
+       "google": {
+         "client_id": "1234567890-xxx.apps.googleusercontent.com",
+         "client_secret": "<GOCSPX-... server-side only>",
+         "callback_urls": [
+           "https://yunhou.ai/auth/callback/google",
+           "https://yunhou.ai/auth/kaya-bridge/google"
+         ]
+       }
+     }
+   }
+   ```
+
+   - `client_secret` 仅 yunhou-users 使用，在 `GET /apps*` 响应中脱敏为 `"***"`，永不下发到 BFF
+   - `callback_urls` 必须全部是 `https://`，或 `http://localhost` / `http://127.0.0.1` / `http://[::1]`（本地开发用）
+
+3. 共用环境变量 `OAUTH_STATE_SECRET`（与 `/auth/{github,wechat}/*` 同源，至少 32 个字符）。
+
+#### 流程
+
+```
+终端用户           BFF               yunhou-users            Google
+   │                │                    │                    │
+   │ 点 Google 登录 │                    │                    │
+   │ ─────────────→ │                    │                    │
+   │                │ GET /auth/google/redirect?app_id=...    │
+   │                │   &redirect_uri=...│                    │
+   │                │ ───────────────→   │                    │
+   │                │                    │ 校验 app_id +      │
+   │                │                    │ callback_urls 白名单│
+   │                │                    │ 签发 HMAC state    │
+   │                │ ← 302 ─────────────│                    │
+   │                │   accounts.google.com/o/oauth2/v2/auth  │
+   │ ← 浏览器跳 ──→ │                    │                    │
+   │ 用户在 Google 授权                                       │
+   │                │ ← 回调到 BFF，转发 /auth/google/callback │
+   │                │   ?code=...&state=...&app_id=...        │
+   │                │                    │ POST oauth2.googleapis.com/token
+   │                │                    │ GET openidconnect.googleapis.com/v1/userinfo
+   │                │                    │ 校验 sub + email_verified
+   │                │                    │ 丢弃 Google token  │
+   │                │                    │ 签发 yunhou JWT    │
+   │ ← 302 跳 BFF ──│                    │                    │
+   │   #token=...   │                    │                    │
+```
+
+#### GET /auth/google/redirect
+
+发起 Google 登录的入口。**不需要鉴权**。
+
+**查询参数**：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `app_id` | 是 | Yunhou app 标识 |
+| `redirect_uri` | 是 | 授权完成后的 BFF 回调 URL，必须命中 `apps.config.oauth_providers.google.callback_urls` 中的某一项 |
+
+**响应（302）**：跳转 `https://accounts.google.com/o/oauth2/v2/auth?client_id=...&redirect_uri=...&response_type=code&scope=openid+email+profile&state=<HMAC>&prompt=select_account`。
+
+**错误响应**：
+
+| HTTP | message | 触发条件 |
+|---|---|---|
+| 400 | `missing app_id` / `missing redirect_uri` | 参数缺失 |
+| 400 | `redirect_uri not in callback_urls whitelist` | `redirect_uri` 不在白名单 |
+| 404 | `app not found` | `app_id` 不存在或已停用 |
+| 404 | `google login not configured` | app 未配置 Google OAuth |
+| 500 | `failed to read app config` / `failed to build authorize url` | 内部错误 |
+
+#### GET /auth/google/callback
+
+Google 授权回调入口。**不需要鉴权**，但 `state` 必须有效。
+
+**查询参数**：`code`、`state`、`app_id`（均必填）。
+
+成功后 302 跳回 BFF 的 `redirect_uri`，将 yunhou JWT 放在 URL fragment 中：
+```text
+https://yunhou.ai/auth/callback/google#token=<yunhou_access>&refresh_token=<yunhou_refresh>&user_id=<uuid>&has_access=<bool>
+```
+
+**错误响应（BFF fragment 路径，302 跳转）**：
+
+- Google 返回 `?error=...`（且 `state` 验证通过）：302 跳回 BFF `#error=<err>&error_description=<desc>`。
+- 上游换 token 或拉 userinfo 失败：302 跳回 BFF `#error=auth_failed&reason=google_upstream`。
+- `AuthService` 预期拒登错误：302 跳回 BFF `#error=auth_failed&reason=<app_not_found|app_disabled|user_not_found|user_suspended>`。
+
+**安全与埋点契约**：
+- 身份主键：`provider = "google"`，`provider_uid = "google_" + sub`。
+- 邮箱合并防护：仅当 Google `/v1/userinfo` 返回 `email_verified == true` 时才写入 `Email` 并参与同邮箱自动合并；未验证邮箱不会绑定或合并已有账号。
+- PostHog `intl` 埋点：通过 Google 首次注册的新用户会触发 `signup_completed`（`region: "intl"`, `auth_provider: "google"`）与 `trial_started`（`region: "intl"`）。
+
+#### 边界总结
+
+| 信息 | yunhou 持有？ | BFF 能拿到？ |
+|---|---|---|
+| Google `client_id` | ✓ | ✓（明文） |
+| Google `client_secret` | ✓ | ✗ |
+| `callback_urls` 白名单 | ✓ | ✗ |
+| Google `access_token` / `refresh_token` / `id_token` | ✓（仅用 `access_token` 调一次 `/v1/userinfo` 后全部丢弃） | ✗ |
+| yunhou `access_token` | yunhou 签发 | ✓（fragment 里） |
+
+---
+
 ### 支付接口
 
 支付接口需要 JWT Bearer Token。所有订单、支付、退款只能由本人访问；所有权由服务端强制校验。
@@ -2848,7 +2962,7 @@ GET /.well-known/jwks.json
 
 | 接口类别 | 限制 | 说明 |
 |---------|------|------|
-| 公共接口（`/healthz`, `/.well-known/jwks.json`, `/auth/refresh`, `/auth/logout`, `/auth/github/*`, `/auth/wechat/*`, `/test/login`, `/apps/:id/plans`） | 10 次/秒，突发 20 | 按客户端 IP 限制；`/healthz` 不在 limiter 路径内（最早期注册，绕过 limiter）；`/apps/:id/plans` 公共可访问（无需鉴权）；`/auth/wechat/redirect` 与 `/auth/wechat/callback` 与 `/auth/github/*` 共用同一 limiter |
+| 公共接口（`/healthz`, `/.well-known/jwks.json`, `/auth/refresh`, `/auth/logout`, `/auth/github/*`, `/auth/google/*`, `/auth/wechat/*`, `/test/login`, `/apps/:id/plans`） | 10 次/秒，突发 20 | 按客户端 IP 限制；`/healthz` 不在 limiter 路径内（最早期注册，绕过 limiter）；`/apps/:id/plans` 公共可访问（无需鉴权）；`/auth/google/*`、`/auth/wechat/*` 与 `/auth/github/*` 共用同一 limiter |
 | 内部服务接口（`/apps`, `/apps/:id`, `/apps/:id/provider-token/:channel`, `/admin/*`） | 30 次/秒，突发 60 | 按客户端 IP 限制；要求 `X-App-ID` 头 + `X-App-Secret` 头 |
 | 用户态接口（`POST /apps/:id/quote`, `POST /chat`, `/payments/*`, `/refunds/*`） | 30 次/秒，突发 60 | 按客户端 IP 限制；要求 JWT（终端用户身份）。`POST /chat` 为独立桶：10 次/秒，突发 20（每请求消耗模型额度，桶更紧且与其他接口隔离） |
 | 用户接口（`/user/*`） | 无显式限制 | 仅要求 JWT |
@@ -2861,6 +2975,7 @@ GET /.well-known/jwks.json
 - [ ] 获取应用的 `app_id` + `app_secret`（`POST /admin/apps` 响应里 `data.secret`，仅一次性返回，需立即落地）
 - [ ] BFF 仅在调用 `GET /apps`、`GET /apps/:id`、`GET /apps/:id/provider-token/:channel` 和所有 `/admin/*` 时带 `X-App-ID` + `X-App-Secret`；`/apps/:id/plans` 与 `/apps/:id/quote` 是公共/用户态接口，无需内部服务鉴权
 - [ ] 实现 GitHub OAuth 重定向登录：BFF 302 到 `/auth/github/redirect?app_id=<app_id>&redirect_uri=<回调 URL>`，让浏览器走完 GitHub 授权；回调页从 URL fragment 解析 `token` / `refresh_token` / `user_id` / `has_access`（注意 fragment 不会上行到服务器，BFF 必须前端 JS 解析）
+- [ ] （国际版可选）实现 Google OAuth 2.0 登录：BFF 302 到 `/auth/google/redirect?app_id=<app_id>&redirect_uri=<回调 URL>`，回调页从 URL fragment 解析 token，并处理 `error=auth_failed&reason=google_upstream`（仅国际版 App 配置 `oauth_providers.google`）
 - [ ] （可选）实现 WeChat OAuth 扫码登录：BFF 302 到 `/auth/wechat/redirect?app_id=<app_id>&redirect_uri=<回调 URL>`，PC 浏览器展示二维码；用户手机微信扫码后在回调页同样从 URL fragment 解析 token；需要识别 fragment 里的 `error=auth_failed&reason=wechat_no_unionid` 并展示对应文案；所有 Yunhou 消费 app 的「网站应用」必须注册在**同一个微信开放平台账号**下才能跨 app unionid 统一
 - [ ] 解析响应中的 `subscription.has_access` 字段，判断用户是否有权限访问
 - [ ] 如果 `subscription.has_access` 为 `false`，提示用户订阅/升级；过期订阅用保留的 `subscription.plan_id` 渲染续费 CTA

@@ -64,11 +64,27 @@ type ProviderToken struct {
 }
 
 // OAuthProvidersConfig groups all OAuth providers configured for an app.
-// Today GitHub and WeChat are supported; the block is structured so future
-// providers slot in alongside.
+// Today GitHub, Google (intl), and WeChat (cn) are supported; the block is
+// structured so future providers slot in alongside.
 type OAuthProvidersConfig struct {
 	GitHub *GitHubOAuthConfig `json:"github,omitempty"`
+	Google *GoogleOAuthConfig `json:"google,omitempty"`
 	WeChat *WeChatOAuthConfig `json:"wechat,omitempty"`
+}
+
+// GoogleOAuthConfig stores the Google OAuth 2.0 Web Application credentials
+// Yunhou uses to run the /auth/google/redirect + /auth/google/callback flow on
+// behalf of a consumer app (intl deployment). Same boundary contract as the
+// GitHub block:
+//
+//   - ClientID is public — Yunhou echoes it in the Google authorize redirect.
+//   - ClientSecret is server-side only. Never returned in any response body.
+//   - CallbackURLs is the whitelist the callback handler matches the incoming
+//     redirect_uri against.
+type GoogleOAuthConfig struct {
+	ClientID     string   `json:"client_id"`
+	ClientSecret string   `json:"client_secret"`
+	CallbackURLs []string `json:"callback_urls"`
 }
 
 // GitHubOAuthConfig stores the GitHub OAuth App credentials Yunhou uses to

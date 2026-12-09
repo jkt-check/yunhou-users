@@ -183,3 +183,69 @@ func TestAppConfig_UnmarshalJSON_WeChatPayOnly(t *testing.T) {
 		t.Errorf("re-marshalled JSON missing wechat_pay key: %s", out)
 	}
 }
+
+func TestAppConfig_UnmarshalJSON_GoogleOAuth(t *testing.T) {
+	t.Run("google standalone round-trip", func(t *testing.T) {
+		raw := []byte(`{
+			"oauth_providers": {
+				"google": {
+					"client_id": "123.apps.googleusercontent.com",
+					"client_secret": "GOCSPX-secret",
+					"callback_urls": ["https://app.example.com/auth/google/callback"]
+				}
+			}
+		}`)
+		var cfg AppConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if cfg.OAuthProviders == nil || cfg.OAuthProviders.Google == nil {
+			t.Fatal("Google OAuth block not populated")
+		}
+		g := cfg.OAuthProviders.Google
+		if g.ClientID != "123.apps.googleusercontent.com" || g.ClientSecret != "GOCSPX-secret" {
+			t.Errorf("unexpected Google config: %+v", g)
+		}
+		if len(g.CallbackURLs) != 1 || g.CallbackURLs[0] != "https://app.example.com/auth/google/callback" {
+			t.Errorf("CallbackURLs = %v", g.CallbackURLs)
+		}
+		if cfg.OAuthProviders.GitHub != nil || cfg.OAuthProviders.WeChat != nil {
+			t.Errorf("unexpected sibling providers populated: %+v", cfg.OAuthProviders)
+		}
+		out, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if !strings.Contains(string(out), `"google"`) {
+			t.Errorf("re-marshalled JSON missing google key: %s", out)
+		}
+	})
+
+	t.Run("google alongside github and wechat", func(t *testing.T) {
+		raw := []byte(`{
+			"oauth_providers": {
+				"github": {"client_id": "gh-id", "client_secret": "gh-sec", "callback_urls": ["https://a/gh"]},
+				"google": {"client_id": "go-id", "client_secret": "go-sec", "callback_urls": ["https://a/go"]},
+				"wechat": {"app_id": "wx0123456789abcdef", "app_secret": "01234567890123456789012345678901", "callback_urls": ["https://a/wx"]}
+			}
+		}`)
+		var cfg AppConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if cfg.OAuthProviders == nil || cfg.OAuthProviders.GitHub == nil || cfg.OAuthProviders.Google == nil || cfg.OAuthProviders.WeChat == nil {
+			t.Fatalf("expected all three providers populated, got %+v", cfg.OAuthProviders)
+		}
+		out, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var roundTrip AppConfig
+		if err := json.Unmarshal(out, &roundTrip); err != nil {
+			t.Fatalf("re-unmarshal: %v", err)
+		}
+		if roundTrip.OAuthProviders.Google.ClientID != "go-id" || roundTrip.OAuthProviders.GitHub.ClientID != "gh-id" || roundTrip.OAuthProviders.WeChat.AppID != "wx0123456789abcdef" {
+			t.Errorf("round-trip mismatch: %+v", roundTrip.OAuthProviders)
+		}
+	})
+}

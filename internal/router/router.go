@@ -87,6 +87,7 @@ func Setup(
 	chatAccessLog *log.Logger,
 	githubOAuthSvc *service.GitHubOAuthService,
 	wechatOAuthSvc *service.WeChatOAuthService,
+	googleOAuthSvc *service.GoogleOAuthService,
 	wechatOAuthMock bool,
 	wechatPayMock bool,
 	// appEnv is cfg.AppEnv: the production signal gating the dev-only
@@ -148,6 +149,11 @@ func Setup(
 	// behind the public limiter like the other /auth/* routes.
 	wechatOAuthGroup := engine.Group("/auth/wechat", publicLimiter)
 	handler.RegisterWeChatOAuthRoutes(wechatOAuthGroup, wechatOAuthSvc, appRepo, authSvc, wechatOAuthMock)
+	// Google OAuth redirect flow (intl only) — same shape as GitHub/WeChat.
+	// Both endpoints are public (no JWT — Google calls back via BFF); they
+	// sit behind the public limiter like the other /auth/* routes.
+	googleOAuthGroup := engine.Group("/auth/google", publicLimiter)
+	handler.RegisterGoogleOAuthRoutes(googleOAuthGroup, googleOAuthSvc, appRepo, authSvc)
 	// Dev-only login endpoint for the L3 e2e-ui suite. The route is only
 	// registered when PAYPAL_L3_E2E_MODE=1 AND APP_ENV is a non-production
 	// value — anywhere else the path does not exist at all, so a stray env

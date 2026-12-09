@@ -3926,7 +3926,7 @@ func TestResolveSubExpiry_HintForwarded(t *testing.T) {
 	}
 
 	// Beyond the plan grant: clamped to ~now + 30d.
-	farHint := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	farHint := time.Now().Add(90 * 24 * time.Hour).UTC().Truncate(time.Second)
 	got, err = s.resolveSubExpiry(context.Background(), tx, uid, "monthly", model.ProductKayaMembership, &farHint, nil, 0)
 	if err != nil {
 		t.Fatalf("resolveSubExpiry far hint: %v", err)

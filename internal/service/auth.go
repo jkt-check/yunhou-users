@@ -251,17 +251,24 @@ func (s *AuthService) LoginWithProfile(ctx context.Context, req LoginWithProfile
 	}
 
 	// M2 analytics: signup_completed fires only for a brand-new user on
-	// the intl (github) surface — wechat logins are cn and never emit.
+	// the intl (github / google) surface — wechat logins are cn and never emit.
 	// Emission is fire-and-forget and follows successful issuance so a
 	// failed login never records a signup.
-	if isNew && providerUser.Provider == "github" {
-		s.emitSignupCompleted(user.ID, appID)
+	if isNew && isIntlAuthProvider(providerUser.Provider) {
+		s.emitSignupCompleted(user.ID, appID, providerUser.Provider)
 	}
 	return resp, nil
 }
 
+// isIntlAuthProvider reports whether the OAuth provider belongs to the
+// international surface (github / google). WeChat is cn-only and never
+// emits intl PostHog events.
+func isIntlAuthProvider(provider string) bool {
+	return provider == "github" || provider == "google"
+}
+
 // emitSignupCompleted captures the M2 signup_completed event. Nil-safe.
-func (s *AuthService) emitSignupCompleted(userID, appID string) {
+func (s *AuthService) emitSignupCompleted(userID, appID, provider string) {
 	if s.analytics == nil {
 		return
 	}
@@ -272,7 +279,7 @@ func (s *AuthService) emitSignupCompleted(userID, appID string) {
 		Timestamp:  time.Now(),
 		Properties: map[string]any{
 			"region":        "intl",
-			"auth_provider": "github",
+			"auth_provider": provider,
 			"app_id":        appID,
 			"environment":   s.analytics.Environment(),
 		},
@@ -355,8 +362,8 @@ const trialPlanID = "trial"
 // 027, scoped per user+product) turns a concurrent duplicate grant into a
 // DB-level no-op (unique violation, logged here).
 // There is deliberately no backfill for pre-existing users (spec: 只发新用户).
-// provider gates the M2 trial_started event: only the intl (github)
-// surface emits; wechat/desktop-cn grants stay silent.
+// provider gates the M2 trial_started event: only the intl (github /
+// google) surface emits; wechat/desktop-cn grants stay silent.
 func (s *AuthService) grantTrialSubscription(ctx context.Context, userID, provider string) {
 	// The grant must outlive the request: a client disconnect mid-login
 	// (mobile norm) cancels the request ctx and would silently cost the
@@ -400,10 +407,10 @@ func (s *AuthService) grantTrialSubscription(ctx context.Context, userID, provid
 	}
 
 	// M2 analytics: trial_started only after the row actually exists, and
-	// only for the intl (github) surface. `source` is deliberately
+	// only for the intl (github / google) surface. `source` is deliberately
 	// omitted — web vs desktop is unknowable at this layer. Emission is
 	// fire-and-forget; a failure can never affect the grant.
-	if provider == "github" {
+	if isIntlAuthProvider(provider) {
 		s.emitTrialStarted(userID, plan, sub)
 	}
 }

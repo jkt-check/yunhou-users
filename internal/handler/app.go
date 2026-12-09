@@ -175,7 +175,7 @@ func unmaskSecret(field, incoming, stored string) (string, error) {
 // secret keys holding a literal "***" (e.g. brand.name) are written as-is
 // — only masked-secret keys are special.
 func restoreMaskedAppConfigSecrets(incoming, stored *model.AppConfig) error {
-	var storedPaypalSecret, storedWeChatPayKey, storedGitHubSecret, storedWeChatSecret string
+	var storedPaypalSecret, storedWeChatPayKey, storedGitHubSecret, storedGoogleSecret, storedWeChatSecret string
 	if sp := stored.PaymentProviders; sp != nil {
 		if p := sp.Paypal; p != nil {
 			storedPaypalSecret = p.ClientSecret
@@ -187,6 +187,9 @@ func restoreMaskedAppConfigSecrets(incoming, stored *model.AppConfig) error {
 	if so := stored.OAuthProviders; so != nil {
 		if g := so.GitHub; g != nil {
 			storedGitHubSecret = g.ClientSecret
+		}
+		if g := so.Google; g != nil {
+			storedGoogleSecret = g.ClientSecret
 		}
 		if w := so.WeChat; w != nil {
 			storedWeChatSecret = w.AppSecret
@@ -211,6 +214,13 @@ func restoreMaskedAppConfigSecrets(incoming, stored *model.AppConfig) error {
 	if op := incoming.OAuthProviders; op != nil {
 		if g := op.GitHub; g != nil {
 			v, err := unmaskSecret("oauth_providers.github.client_secret", g.ClientSecret, storedGitHubSecret)
+			if err != nil {
+				return err
+			}
+			g.ClientSecret = v
+		}
+		if g := op.Google; g != nil {
+			v, err := unmaskSecret("oauth_providers.google.client_secret", g.ClientSecret, storedGoogleSecret)
 			if err != nil {
 				return err
 			}
@@ -256,6 +266,11 @@ func rejectMaskedSentinelAtCreate(cfg *model.AppConfig) error {
 				return err
 			}
 		}
+		if g := op.Google; g != nil {
+			if err := check("oauth_providers.google.client_secret", g.ClientSecret); err != nil {
+				return err
+			}
+		}
 		if w := op.WeChat; w != nil {
 			if err := check("oauth_providers.wechat.app_secret", w.AppSecret); err != nil {
 				return err
@@ -293,6 +308,9 @@ func redactAppConfigSecrets(app *model.App) *model.App {
 	if op := cfg.OAuthProviders; op != nil {
 		if op.GitHub != nil && op.GitHub.ClientSecret != "" {
 			op.GitHub.ClientSecret = redactedSecret
+		}
+		if op.Google != nil && op.Google.ClientSecret != "" {
+			op.Google.ClientSecret = redactedSecret
 		}
 		if op.WeChat != nil && op.WeChat.AppSecret != "" {
 			op.WeChat.AppSecret = redactedSecret
@@ -647,6 +665,11 @@ func validateAppConfig(cfg *model.AppConfig) error {
 				return err
 			}
 		}
+		if g := gh.Google; g != nil {
+			if err := validateGoogleOAuthConfig(g); err != nil {
+				return err
+			}
+		}
 		if w := gh.WeChat; w != nil {
 			if err := validateWeChatOAuthConfig(w); err != nil {
 				return err
@@ -656,36 +679,49 @@ func validateAppConfig(cfg *model.AppConfig) error {
 	return nil
 }
 
+// validateClientOAuthConfig enforces the boundary contract for client_id +
+// client_secret + callback_urls OAuth providers (GitHub / Google).
+func validateClientOAuthConfig(provider, clientID, clientSecret string, callbackURLs []string) error {
+	prefix := "oauth_providers." + provider
+	if clientID == "" {
+		return errors.New(prefix + ".client_id is required")
+	}
+	if clientSecret == "" {
+		return errors.New(prefix + ".client_secret is required")
+	}
+	if len(callbackURLs) == 0 {
+		return errors.New(prefix + ".callback_urls must list at least one URL")
+	}
+	seen := make(map[string]struct{}, len(callbackURLs))
+	for _, u := range callbackURLs {
+		if u == "" {
+			return errors.New(prefix + ".callback_urls entries must not be empty")
+		}
+		// Restrict to https (callback URLs go over the wire carrying tokens);
+		// http is allowed only on loopback for local dev.
+		if !isAcceptableCallbackURL(u) {
+			return errors.New(prefix + ".callback_urls entries must be https:// or http://127.0.0.1 / http://localhost")
+		}
+		if _, dup := seen[u]; dup {
+			return errors.New(prefix + ".callback_urls must not contain duplicates")
+		}
+		seen[u] = struct{}{}
+	}
+	return nil
+}
+
 // validateGitHubOAuthConfig enforces the boundary contract for a GitHub
 // OAuth App stored in apps.config.oauth_providers.github. Required when the
 // block is present; absence of the block means "GitHub login disabled for
 // this app" and is allowed.
 func validateGitHubOAuthConfig(g *model.GitHubOAuthConfig) error {
-	if g.ClientID == "" {
-		return errors.New("oauth_providers.github.client_id is required")
-	}
-	if g.ClientSecret == "" {
-		return errors.New("oauth_providers.github.client_secret is required")
-	}
-	if len(g.CallbackURLs) == 0 {
-		return errors.New("oauth_providers.github.callback_urls must list at least one URL")
-	}
-	seen := make(map[string]struct{}, len(g.CallbackURLs))
-	for _, u := range g.CallbackURLs {
-		if u == "" {
-			return errors.New("oauth_providers.github.callback_urls entries must not be empty")
-		}
-		// Restrict to https (callback URLs go over the wire carrying tokens);
-		// http is allowed only on loopback for local dev.
-		if !isAcceptableCallbackURL(u) {
-			return errors.New("oauth_providers.github.callback_urls entries must be https:// or http://127.0.0.1 / http://localhost")
-		}
-		if _, dup := seen[u]; dup {
-			return errors.New("oauth_providers.github.callback_urls must not contain duplicates")
-		}
-		seen[u] = struct{}{}
-	}
-	return nil
+	return validateClientOAuthConfig("github", g.ClientID, g.ClientSecret, g.CallbackURLs)
+}
+
+// validateGoogleOAuthConfig enforces the boundary contract for a Google
+// OAuth 2.0 Web Application stored in apps.config.oauth_providers.google.
+func validateGoogleOAuthConfig(g *model.GoogleOAuthConfig) error {
+	return validateClientOAuthConfig("google", g.ClientID, g.ClientSecret, g.CallbackURLs)
 }
 
 // wechatAppIDPattern matches WeChat Open Platform 网站应用 AppID format:

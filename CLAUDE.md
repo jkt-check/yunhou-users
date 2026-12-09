@@ -4,14 +4,14 @@ This file provides guidance to kscc (claude.ai/code) when working with code in t
 
 ## Project Overview
 
-Yunhou Users is a **shared user management API** serving multiple consumer applications via RESTful APIs. All apps share the same user identity — one account per person across all consumers. Authentication is **GitHub OAuth and WeChat Open Platform 网站应用 (QR-code) login** (via `/auth/github/*` and `/auth/wechat/*` redirect flows); there is no email/password registration, no `POST /auth/login`. WeChat is added as a parallel provider that mirrors the GitHub flow verbatim — same JWT issuance, same BFF-facing fragment-based redirect contract. The `social_identities.provider` CHECK constraint already permits `'wechat'`.
+Yunhou Users is a **shared user management API** serving multiple consumer applications via RESTful APIs. All apps share the same user identity — one account per person across all consumers. Authentication is **GitHub OAuth, Google OAuth 2.0 / OIDC (intl-only), and WeChat Open Platform 网站应用 (QR-code) login** (via `/auth/github/*`, `/auth/google/*`, and `/auth/wechat/*` redirect flows); there is no email/password registration, no `POST /auth/login`. Google and WeChat mirror the GitHub flow — same JWT issuance, same BFF-facing fragment-based redirect contract. The `social_identities.provider` CHECK constraint already permits `'github'`, `'google'`, and `'wechat'`.
 
 ## Architecture
 
 - **Shared identity**: One user account across all consumer apps
 - **Plan-based access**: Apps are accessible only through an active subscription whose active Plan includes the requested app
 - **API-first**: Consumer apps integrate via REST; no server-rendered UI
-- **OAuth redirect flow**: Login is via `/auth/{github,wechat}/redirect` → `/auth/{github,wechat}/callback`. Yunhou holds each app's GitHub OAuth App `client_secret` / WeChat Open Platform 网站应用 AppSecret and runs the code exchange server-side. There is no `POST /auth/login` endpoint. The two providers share `util.IssueOAuthState` for the HMAC state token — the state binding is `(appID, callbackIndex)`, provider-agnostic.
+- **OAuth redirect flow**: Login is via `/auth/{github,google,wechat}/redirect` → `/auth/{github,google,wechat}/callback`. Yunhou holds each app's GitHub OAuth App `client_secret` / Google OAuth `client_secret` / WeChat Open Platform 网站应用 AppSecret and runs the code exchange server-side. There is no `POST /auth/login` endpoint. All three providers share `util.IssueOAuthState` for the HMAC state token — the state binding is `(appID, callbackIndex)`, provider-agnostic.
 - **Subscription-derived authorization**: Login remains available without a usable subscription, but JWT `scope` and `subscription.has_access` are narrowed according to the subscription decision matrix below
 - **Subscription expiry contract**: `subscriptions.expires_at` is set to a meaningful RFC3339 timestamp on activation — except the documented degraded branch where the plan row is missing at activation time, which writes NULL + audit log `subscription_expiry_plan_missing`. When neither the channel webhook payload nor the BFF's `/payments/orders/:id/confirm` input supplies `sub_expires_at` (WeChat v3 NATIVE never does), `service.resolveSubExpiry` falls back to `time.Now() + plan.interval_days*24h`. Pre-fix rows (activated before 2026-07-27) stay NULL — the auth path's `isExpiredAt` treats NULL as "never expires"; BFF UI should branch on `expires_at: null`, not on field absence. The `SubscriptionInfo.ExpiresAt` JSON field is always present (no `omitempty`).
 - **Refresh token rotation**: Every refresh invalidates the old refresh token and issues a new one. Rotation records `revoked_at` + `rotated_to` on the old session (migration 020); a retry presenting the old token within the 60s grace window follows `rotated_to` and rotates the successor (lost-response retry on flaky networks), while a replay outside the window revokes the whole (user, app) session family
@@ -30,7 +30,7 @@ All repos are interface-based (`repo.UserRepo`, etc.) for testability. Handler t
 
 ### Auth Flow
 
-1. `GET /auth/{github,wechat}/redirect` → `GET /auth/{github,wechat}/callback` — the GitHub OAuth / WeChat Open Platform 网站应用 redirect flows. Yunhou holds each app's `client_secret` (GitHub) / `app_secret` (WeChat) and runs the code exchange server-side. The callback redirects to the BFF with the JWT in the URL fragment. WeChat additionally requires `unionid` from `/sns/userinfo`; logins without it are rejected with `reason=wechat_no_unionid`.
+1. `GET /auth/{github,google,wechat}/redirect` → `GET /auth/{github,google,wechat}/callback` — the GitHub OAuth / Google OAuth 2.0 (intl-only) / WeChat Open Platform 网站应用 redirect flows. Yunhou holds each app's `client_secret` (GitHub/Google) / `app_secret` (WeChat) and runs the code exchange server-side. The callback redirects to the BFF with the JWT in the URL fragment. Google populates `email` (for email-merge) only when `email_verified=true`; WeChat additionally requires `unionid` from `/sns/userinfo` (rejected with `reason=wechat_no_unionid`).
 2. `POST /auth/refresh` — exchanges refresh token for new tokens (checks subscription, rotates refresh token)
 3. `POST /auth/logout` — revokes refresh token
 4. Consumer apps verify access tokens locally via `GET /.well-known/jwks.json` (RSA256 JWK, kid=`yunhou-users-rsa`)
@@ -101,7 +101,7 @@ All repos are interface-based (`repo.UserRepo`, etc.) for testability. Handler t
 | `PAYPAL_API_BASE_SANDBOX` | No | `https://api-m.sandbox.paypal.com` | |
 | `PAYPAL_API_BASE_LIVE` | No | `https://api-m.paypal.com` | |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | No | (empty) | Not consumed by the running redirect flow — `/auth/github/*` reads each app's GitHub OAuth App credentials from `apps.config.oauth_providers.github` in the DB. Safe to leave blank. |
-| `OAUTH_STATE_SECRET` | Yes | (required) | HMAC key for the OAuth `state` parameter (`/auth/{github,wechat}/redirect` + `/auth/{github,wechat}/callback`). The state binding is provider-agnostic — both flows share `util.IssueOAuthState` and bind `(app_id, callback_index)`. Server-side only — multi-instance deployments must share the same value. **Minimum 32 characters** — `Config.Validate` rejects shorter values. Generate with `openssl rand -hex 32`. |
+| `OAUTH_STATE_SECRET` | Yes | (required) | HMAC key for the OAuth `state` parameter (`/auth/{github,google,wechat}/redirect` + `/auth/{github,google,wechat}/callback`). The state binding is provider-agnostic — all flows share `util.IssueOAuthState` and bind `(app_id, callback_index)`. Server-side only — multi-instance deployments must share the same value. **Minimum 32 characters** — `Config.Validate` rejects shorter values. Generate with `openssl rand -hex 32`. |
 | `PAYPAL_L3_E2E_MODE` | No | (empty) | Dev-only gate for `POST /test/login?plan_id=<plan-id>`. `1` enables the endpoint; any other value (or unset) makes the handler return 404. Every enabled request must supply an explicit Plan ID. Used by `tests/e2e-ui/` to mint JWTs without OAuth. |
 | `INFERENCE_ACCOUNT_RPM` | No | `120` | Global per-billing-account requests-per-minute limit, enforced in the business admission together with the selected policy's `rpm_limit` and the customer Key's `rpm_limit` (all three are simultaneous hard limits). Counted in PostgreSQL (rolling 60s window) so all instances/Keys and both `/chat` and `/v1` share one account counter. `0` disables the account-level limit. |
 | `DEEPSEEK_API_KEY` | No (empty = chat disabled) | (empty) | Server-side DeepSeek API key backing `POST /chat`. Empty = endpoint returns 404 (same convention as empty webhook secrets). Consumer apps never see it — they call `/chat` with a user JWT. |
@@ -139,6 +139,7 @@ closed with HTTP 503 `service_unavailable` (never a fake quota exhaustion).
 - `GET /.well-known/jwks.json`, `POST /auth/refresh`, `POST /auth/logout`
 - `GET /apps/:id/plans` — returns active and listed Plans (`is_active=true AND is_listed=true`) as `PublicPlan` DTOs, including `currency`, `trial_days`, nullable `description`, and `display_order` alongside price/app/provider/cycle data.
 - `GET /auth/github/redirect` and `GET /auth/github/callback` — the GitHub OAuth Authorization Code flow. Yunhou holds the OAuth App's `client_secret` and runs the code exchange server-side; the BFF supplies Yunhou `app_id` and a whitelisted `redirect_uri`; Yunhou loads the OAuth credentials from the app configuration. See "Boundary" below.
+- `GET /auth/google/redirect` and `GET /auth/google/callback` — the Google OAuth 2.0 / OIDC Authorization Code flow (**intl deployment only**; `cn` apps leave `apps.config.oauth_providers.google` unconfigured and receive 404). Yunhou holds each app's `client_secret` in `apps.config.oauth_providers.google` and exchanges the code at `oauth2.googleapis.com/token` + fetches `openidconnect.googleapis.com/v1/userinfo`. Upstream errors redirect to the BFF with `#error=auth_failed&reason=google_upstream`.
 - `GET /auth/wechat/redirect` and `GET /auth/wechat/callback` — the WeChat Open Platform 网站应用 (QR-code) OAuth2.0 flow. Same posture as GitHub: Yunhou holds each app's `app_secret` and runs the code exchange server-side. The authorize URL is `open.weixin.qq.com/connect/qrconnect` (with mandatory `#wechat_redirect` fragment), and `redirect_uri` must match an entry in `apps.config.oauth_providers.wechat.callback_urls`. Yunhou REJECTS logins where `/sns/userinfo` lacks `unionid` (returned as `#error=auth_failed&reason=wechat_no_unionid`).
 - `POST /test/login?plan_id=<plan-id>` — **dev-only** (gated by `PAYPAL_L3_E2E_MODE=1`, otherwise returns 404). `plan_id` is required; missing returns 400, unknown returns 404, inactive Plans return 400, while non-accepting Plans return 409 with `plan is not accepting new subscriptions`. Used by `tests/e2e-ui/` and `tests/integration/` to mint JWTs without going through OAuth. Never exposed in production.
 
@@ -191,7 +192,7 @@ The design principle for user/identity/payment key information: **Yunhou holds i
 | `state` token (CSRF + open-redirect defence) | yunhou-users | HMAC-signed (`OAUTH_STATE_SECRET`); stateless — multi-instance deployment shares the secret. Binds `(app_id, callback_index)`. Expiry 5 min. |
 | yunhou's own JWT | yunhou-users | Returned to the BFF via the redirect URL's **fragment** (`#token=...`) — fragment is not sent to servers, so the access_token doesn't leak via referer / logs. |
 
-The legacy `POST /auth/login` direct-token path has been **removed entirely** — GitHub and WeChat are the only login providers, both via the redirect flow described above.
+The legacy `POST /auth/login` direct-token path has been **removed entirely** — GitHub, Google (intl), and WeChat are the only login providers, all via the redirect flow described above.
 
 ## WeChat OAuth Boundary
 
@@ -208,3 +209,19 @@ The same boundary applies to WeChat Open Platform 网站应用 (website app) log
 **Identity key:** `social_identities.provider_uid = "wechat_" + unionid`. Yunhou REJECTS logins where `/sns/userinfo` does not return `unionid`. The 网站应用 flow requests only `scope=snsapi_login`; a missing `unionid` generally indicates that the website app is not bound under the same WeChat Open Platform account required for cross-app identity unification. This rejects per-app identity fragmentation — without unionid, the same WeChat user across two Yunhou consumer apps would get two Yunhou accounts.
 
 **Cross-app unionid unification** requires all Yunhou consumer apps to register their WeChat 网站应用 under the SAME 微信开放平台 account. This is a Tencent-side requirement, not enforced in code; operators document it in the consumer-app onboarding runbook.
+
+## Google OAuth Boundary
+
+The same boundary applies to Google OAuth 2.0 / OIDC login (**international `intl` deployment only** — `cn` apps omit `apps.config.oauth_providers.google`). The flow authorizes at `accounts.google.com/o/oauth2/v2/auth` (`scope=openid email profile`, `prompt=select_account`), exchanges the code at `POST oauth2.googleapis.com/token`, and fetches the user profile at `GET openidconnect.googleapis.com/v1/userinfo`.
+
+| Key information | Held by | Reachable by |
+|---|---|---|
+| Google OAuth `client_id` | yunhou-users | Echoed in the upstream `accounts.google.com/o/oauth2/v2/auth` URL. Public by design. |
+| Google OAuth `client_secret` | yunhou-users only | **Never** sent to the BFF (masked as `"***"` on `/apps*` GETs). Used only inside `/auth/google/callback` to exchange the auth code. |
+| `callback_urls` whitelist | yunhou-users | Compared against the BFF-supplied `redirect_uri` on redirect. Stored in `apps.config.oauth_providers.google.callback_urls`. |
+| Google `access_token` (after code exchange) | yunhou-users (transient) | Used once for `GET /v1/userinfo`, then dropped. Never written to DB or returned to BFF. Google `refresh_token` / `id_token` are discarded. |
+| `state` token | yunhou-users | Shared `util.IssueOAuthState` / `util.VerifyOAuthState` (`OAUTH_STATE_SECRET`), binding `(app_id, callback_index)` for 5 min. |
+
+**Identity key & email-merge safety:** `social_identities.provider = "google"`, `provider_uid = "google_" + sub`. `Email` is populated **only** when `email_verified == true` so unverified accounts can never merge into an existing user's account. Upstream failures during code exchange or userinfo fetch redirect back to the BFF with `#error=auth_failed&reason=google_upstream`.
+
+**PostHog `intl` analytics:** Brand-new users (`isNew == true`) signing up via `"google"` emit `signup_completed` (`region: "intl"`, `auth_provider: "google"`) and `trial_started` (`region: "intl"`), mirroring `"github"`. Email-merge logins (`isNew == false`) and `"wechat"` (`cn`) logins do not emit.

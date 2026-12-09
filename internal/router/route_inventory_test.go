@@ -118,7 +118,7 @@ func buildFullRouteInventory(t *testing.T) []routeEntry {
 		nil, nil, // providerTokenSvc, quoteSvc
 		nil,      // chatSvc
 		nil,      // chatAccessLog
-		nil, nil, // githubOAuthSvc, wechatOAuthSvc
+		nil, nil, nil, // githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc
 		false, // wechatOAuthMock
 		false, // wechatPayMock
 		"dev", // appEnv — 非生产，保证 /test/login 这类条件路由的装配面被覆盖

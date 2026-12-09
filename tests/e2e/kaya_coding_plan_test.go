@@ -263,6 +263,7 @@ func setupCodingPlanChain(t *testing.T, up *chatStubUpstream) *chainServer {
 		service.NewChatService(nil, subRepo, planRepo, repo.NewLLMUsageRepo(db)), nil,
 		service.NewGitHubOAuthService(cfg.OAuthStateSecret),
 		service.NewWeChatOAuthService(cfg.OAuthStateSecret),
+		nil,
 		false, true, "e2e", /* wechatPayMock, appEnv */
 		service.NewUsageService(repo.NewUsageRepo(db)), service.NewUsageTokenService(repo.NewUsageTokenRepo(db), "hour", 180, 500000), nil, nil, accessOps, nil, nil, nil, nil,
 		nil) // dashboardAppIDs — dashboard 运营面在本套件不触发

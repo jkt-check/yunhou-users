@@ -571,3 +571,79 @@ func TestE2E_GitHubOAuth_RedirectToCallback(t *testing.T) {
 		t.Error("expected at least one github social_identity row bound by callback")
 	}
 }
+
+// TestE2E_GoogleOAuth_RedirectToCallback drives the full Google OAuth
+// redirect->callback flow against an httptest mock of Google OAuth/OIDC.
+func TestE2E_GoogleOAuth_RedirectToCallback(t *testing.T) {
+	google := newMockGoogleServer(t)
+	srv, db := setupE2EServerWithGH(t)
+	srv.GoogleOAuthService.SetAuthorizeURL(google.URL + "/o/oauth2/v2/auth")
+	srv.GoogleOAuthService.SetAccessTokenURL(google.URL + "/token")
+	srv.GoogleOAuthService.SetUserInfoURL(google.URL + "/v1/userinfo")
+	engine := srv.Engine
+
+	// 1. /auth/google/redirect -> 302 to Google authorize URL with HMAC state.
+	redirectResp := doRequest(t, engine, http.MethodGet,
+		"/auth/google/redirect?app_id=yundian&redirect_uri=https://staging.yunhouai.com/auth/callback",
+		"", nil)
+	if redirectResp.StatusCode != http.StatusFound {
+		t.Fatalf("/auth/google/redirect: expected 302, got %d %s", redirectResp.StatusCode, string(redirectResp.Body))
+	}
+	loc := redirectResp.Headers.Get("Location")
+	if !strings.HasPrefix(loc, google.URL+"/o/oauth2/v2/auth") {
+		t.Errorf("redirect Location = %q, want mock Google URL prefix %q", loc, google.URL)
+	}
+	parsedLoc, perr := url.Parse(loc)
+	if perr != nil {
+		t.Fatalf("parse redirect location: %v", perr)
+	}
+	state := parsedLoc.Query().Get("state")
+	if state == "" {
+		t.Fatal("could not extract state from redirect Location")
+	}
+
+	// 2. /auth/google/callback with valid code + state -> 302 to BFF with token fragment.
+	cbResp := doRequest(t, engine, http.MethodGet,
+		"/auth/google/callback?code="+mockGoogleCode+"&state="+state+"&app_id=yundian",
+		"", nil)
+	if cbResp.StatusCode != http.StatusFound {
+		t.Fatalf("/auth/google/callback: expected 302, got %d %s", cbResp.StatusCode, string(cbResp.Body))
+	}
+	cbLoc := cbResp.Headers.Get("Location")
+	if !strings.Contains(cbLoc, "https://staging.yunhouai.com/auth/callback#") {
+		t.Errorf("callback Location = %q, want BFF callback URL with fragment", cbLoc)
+	}
+	cbParsed, perr := url.Parse(cbLoc)
+	if perr != nil {
+		t.Fatalf("parse callback location: %v", perr)
+	}
+	fragValues, perr := url.ParseQuery(cbParsed.Fragment)
+	if perr != nil {
+		t.Fatalf("parse callback fragment: %v", perr)
+	}
+	if fragValues.Get("token") == "" {
+		t.Error("callback fragment missing token parameter")
+	}
+	if fragValues.Get("refresh_token") == "" {
+		t.Error("callback fragment missing refresh_token parameter")
+	}
+
+	// 3. Verify user + google social_identity rows persisted.
+	var userCount int
+	if err := db.GetContext(context.Background(), &userCount,
+		`SELECT COUNT(*) FROM users`); err != nil {
+		t.Fatal(err)
+	}
+	if userCount < 1 {
+		t.Error("expected at least one user row created by Google callback")
+	}
+	var idCount int
+	if err := db.GetContext(context.Background(), &idCount,
+		`SELECT COUNT(*) FROM social_identities WHERE provider = 'google' AND provider_uid = $1`,
+		"google_"+mockGoogleSub); err != nil {
+		t.Fatal(err)
+	}
+	if idCount != 1 {
+		t.Errorf("expected 1 google social_identity row, got %d", idCount)
+	}
+}

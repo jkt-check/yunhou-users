@@ -74,6 +74,10 @@ const (
 	mockGitHubUID  = "999888777"
 	mockGitHubUser = "e2e_test_user"
 	mockGitHubMail = "e2e@test.example.com"
+	mockGoogleCode = "mock-google-auth-code"
+	mockGoogleSub  = "109876543210"
+	mockGoogleUser = "E2E Google User"
+	mockGoogleMail = "e2e-google@test.example.com"
 	superAppID     = "yundian"
 	// e2eAppSecret is the plaintext secret every seeded app uses. The
 	// bcrypt-hashed form lives in apps.secret_hash; tests set the matching
@@ -230,6 +234,14 @@ func seedTestData(t *testing.T, db *sqlx.DB) {
 					"https://staging.yunhouai.com/auth/callback",
 					"https://bff.example.com/auth/github-callback"
 				]
+			},
+			"google": {
+				"client_id": "1234567890-e2e.apps.googleusercontent.com",
+				"client_secret": "GOCSPX-e2e_test_google_secret",
+				"callback_urls": [
+					"https://staging.yunhouai.com/auth/callback",
+					"https://bff.example.com/auth/google-callback"
+				]
 			}
 		}
 	}`
@@ -354,6 +366,7 @@ func setupE2EServer(t *testing.T) (*gin.Engine, *httptest.Server, *sqlx.DB) {
 	chatSvc := service.NewChatService(llm.LegacyCatalog(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.DeepSeekModel), subRepo, planRepo, repo.NewLLMUsageRepo(db)) // chat disabled in e2e helpers
 	githubOAuthSvc := service.NewGitHubOAuthService(cfg.OAuthStateSecret)
 	wechatOAuthSvc := service.NewWeChatOAuthService(cfg.OAuthStateSecret)
+	googleOAuthSvc := service.NewGoogleOAuthService(cfg.OAuthStateSecret)
 	// Cancellable context so rate-limit cleanup goroutines die at test end
 	// (see setupE2EServerWithVerifier for the full rationale).
 	setupCtx, cancelSetup := context.WithCancel(context.Background())
@@ -362,7 +375,7 @@ func setupE2EServer(t *testing.T) (*gin.Engine, *httptest.Server, *sqlx.DB) {
 		appRepo, repo.NewAuditLogRepo(db), userRepo, identityRepo, planRepo, subRepo, sessionRepo,
 		tokenSvc, authSvc, subSvc, planSvc,
 		paymentSvc, &middleware.MultiChannelVerifier{}, nil,
-		providerTokenSvc, quoteSvc, chatSvc, nil, githubOAuthSvc, wechatOAuthSvc, false, false, "e2e", service.NewUsageService(repo.NewUsageRepo(db)), service.NewUsageTokenService(repo.NewUsageTokenRepo(db), "hour", 180, 500000), nil, nil, nil, service.NewLLMUsageService(repo.NewLLMUsageRepo(db)), nil, service.NewAdminOpsService(repo.NewAdminUsersRepo(db)), service.NewAdminUsersService(repo.NewAdminUsersRepo(db)),
+		providerTokenSvc, quoteSvc, chatSvc, nil, githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc, false, false, "e2e", service.NewUsageService(repo.NewUsageRepo(db)), service.NewUsageTokenService(repo.NewUsageTokenRepo(db), "hour", 180, 500000), nil, nil, nil, service.NewLLMUsageService(repo.NewLLMUsageRepo(db)), nil, service.NewAdminOpsService(repo.NewAdminUsersRepo(db)), service.NewAdminUsersService(repo.NewAdminUsersRepo(db)),
 		cfg.DashboardAppIDs)
 
 	return engine, nil, db
@@ -453,6 +466,7 @@ func setupE2EServerWithGH(t *testing.T) (*E2EServer, *sqlx.DB) {
 	chatSvc := service.NewChatService(llm.LegacyCatalog(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.DeepSeekModel), subRepo, planRepo, repo.NewLLMUsageRepo(db)) // chat disabled in e2e helpers
 	githubOAuthSvc := service.NewGitHubOAuthService(cfg.OAuthStateSecret)
 	wechatOAuthSvc := service.NewWeChatOAuthService(cfg.OAuthStateSecret)
+	googleOAuthSvc := service.NewGoogleOAuthService(cfg.OAuthStateSecret)
 
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
@@ -463,13 +477,14 @@ func setupE2EServerWithGH(t *testing.T) (*E2EServer, *sqlx.DB) {
 		appRepo, repo.NewAuditLogRepo(db), userRepo, identityRepo, planRepo, subRepo, sessionRepo,
 		tokenSvc, authSvc, subSvc, planSvc,
 		paymentSvc, &middleware.MultiChannelVerifier{}, nil,
-		providerTokenSvc, quoteSvc, chatSvc, nil, githubOAuthSvc, wechatOAuthSvc, false, false, "e2e", service.NewUsageService(repo.NewUsageRepo(db)), service.NewUsageTokenService(repo.NewUsageTokenRepo(db), "hour", 180, 500000), nil, nil, nil, service.NewLLMUsageService(repo.NewLLMUsageRepo(db)), nil, service.NewAdminOpsService(repo.NewAdminUsersRepo(db)), service.NewAdminUsersService(repo.NewAdminUsersRepo(db)),
+		providerTokenSvc, quoteSvc, chatSvc, nil, githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc, false, false, "e2e", service.NewUsageService(repo.NewUsageRepo(db)), service.NewUsageTokenService(repo.NewUsageTokenRepo(db), "hour", 180, 500000), nil, nil, nil, service.NewLLMUsageService(repo.NewLLMUsageRepo(db)), nil, service.NewAdminOpsService(repo.NewAdminUsersRepo(db)), service.NewAdminUsersService(repo.NewAdminUsersRepo(db)),
 		cfg.DashboardAppIDs)
 
 	return &E2EServer{
 		Engine:             engine,
 		DB:                 db,
 		GitHubOAuthService: githubOAuthSvc,
+		GoogleOAuthService: googleOAuthSvc,
 	}, db
 }
 
@@ -497,6 +512,32 @@ func newMockGitHubServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/user/emails", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `[{"email":"%s","primary":true,"verified":true}]`, mockGitHubMail)
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func newMockGoogleServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("code") != mockGoogleCode {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintf(w, `{"error":"invalid_grant"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"access_token":"ya29.mock_token_12345","token_type":"Bearer"}`)
+	})
+
+	mux.HandleFunc("/v1/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"sub":%q,"name":%q,"email":%q,"email_verified":true,"picture":"https://lh3.googleusercontent.com/a/mock"}`,
+			mockGoogleSub, mockGoogleUser, mockGoogleMail)
 	})
 
 	srv := httptest.NewServer(mux)
@@ -578,6 +619,7 @@ type E2EServer struct {
 	// override the upstream URLs to point at the mock httptest server
 	// rather than api.github.com. Production wiring leaves this nil.
 	GitHubOAuthService *service.GitHubOAuthService
+	GoogleOAuthService *service.GoogleOAuthService
 }
 
 // setupE2EServerWithVerifier returns a server wired with real signature
@@ -745,13 +787,14 @@ func setupE2EServerWithVerifierOpts(t *testing.T, wechatPayMock bool) *E2EServer
 	chatSvc := service.NewChatService(llm.LegacyCatalog(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.DeepSeekModel), subRepo, planRepo, repo.NewLLMUsageRepo(db)) // chat disabled in e2e helpers
 	githubOAuthSvc := service.NewGitHubOAuthService(cfg.OAuthStateSecret)
 	wechatOAuthSvc := service.NewWeChatOAuthService(cfg.OAuthStateSecret)
+	googleOAuthSvc := service.NewGoogleOAuthService(cfg.OAuthStateSecret)
 	setupCtx, cancelSetup := context.WithCancel(context.Background())
 	t.Cleanup(cancelSetup)
 	router.Setup(setupCtx, engine, db,
 		appRepo, repo.NewAuditLogRepo(db), userRepo, identityRepo, planRepo, subRepo, sessionRepo,
 		tokenSvc, authSvc, subSvc, planSvc,
 		paymentSvc, mv, []byte(e2eWeChatKey),
-		providerTokenSvc, quoteSvc, chatSvc, nil, githubOAuthSvc, wechatOAuthSvc, false, wechatPayMock, "e2e", service.NewUsageService(repo.NewUsageRepo(db)), service.NewUsageTokenService(repo.NewUsageTokenRepo(db), "hour", 180, 500000), nil, nil, nil, service.NewLLMUsageService(repo.NewLLMUsageRepo(db)), nil, service.NewAdminOpsService(repo.NewAdminUsersRepo(db)), service.NewAdminUsersService(repo.NewAdminUsersRepo(db)),
+		providerTokenSvc, quoteSvc, chatSvc, nil, githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc, false, wechatPayMock, "e2e", service.NewUsageService(repo.NewUsageRepo(db)), service.NewUsageTokenService(repo.NewUsageTokenRepo(db), "hour", 180, 500000), nil, nil, nil, service.NewLLMUsageService(repo.NewLLMUsageRepo(db)), nil, service.NewAdminOpsService(repo.NewAdminUsersRepo(db)), service.NewAdminUsersService(repo.NewAdminUsersRepo(db)),
 		cfg.DashboardAppIDs)
 
 	alipayPrivHolder.Store(alipayPriv)

@@ -241,7 +241,7 @@ func TestSetup_RegistersAllRoutes(t *testing.T) {
 		nil, nil, // providerTokenSvc, quoteSvc
 		nil,      // chatSvc
 		nil,      // chatAccessLog
-		nil, nil, // githubOAuthSvc, wechatOAuthSvc
+		nil, nil, nil, // githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc
 		false,               // wechatOAuthMock
 		false,               // wechatPayMock
 		"dev",               // appEnv — non-production, so /test/login may mount
@@ -267,6 +267,12 @@ func TestSetup_RegistersAllRoutes(t *testing.T) {
 		"GET:/.well-known/jwks.json",
 		"POST:/auth/refresh",
 		"POST:/auth/logout",
+		"GET:/auth/github/redirect",
+		"GET:/auth/github/callback",
+		"GET:/auth/wechat/redirect",
+		"GET:/auth/wechat/callback",
+		"GET:/auth/google/redirect",
+		"GET:/auth/google/callback",
 		"GET:/user/profile",
 		"PATCH:/user/profile",
 		"GET:/user/identities",
@@ -398,7 +404,7 @@ func TestSetup_TestLoginGatedOnEnv(t *testing.T) {
 		nil, nil, // providerTokenSvc, quoteSvc
 		nil,      // chatSvc
 		nil,      // chatAccessLog
-		nil, nil, // githubOAuthSvc, wechatOAuthSvc
+		nil, nil, nil, // githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc
 		false,               // wechatOAuthMock
 		false,               // wechatPayMock
 		"dev",               // appEnv — non-production, so /test/login may mount
@@ -445,7 +451,7 @@ func TestSetup_TestLoginRefusedUnderProductionEnv(t *testing.T) {
 			nil, nil, // providerTokenSvc, quoteSvc
 			nil,      // chatSvc
 			nil,      // chatAccessLog
-			nil, nil, // githubOAuthSvc, wechatOAuthSvc
+			nil, nil, nil, // githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc
 			false,               // wechatOAuthMock
 			false,               // wechatPayMock
 			appEnv,              // production signal — /test/login must stay unmounted
@@ -490,7 +496,7 @@ func TestSetup_RelayRoutesWired(t *testing.T) {
 		nil, nil, // providerTokenSvc, quoteSvc
 		nil,      // chatSvc
 		nil,      // chatAccessLog
-		nil, nil, // githubOAuthSvc, wechatOAuthSvc
+		nil, nil, nil, // githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc
 		false,         // wechatOAuthMock
 		false,         // wechatPayMock
 		"dev",         // appEnv
@@ -561,7 +567,7 @@ func TestSetup_UsageTokenRoutesWired(t *testing.T) {
 			nil, nil, // providerTokenSvc, quoteSvc
 			nil,      // chatSvc
 			nil,      // chatAccessLog
-			nil, nil, // githubOAuthSvc, wechatOAuthSvc
+			nil, nil, nil, // githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc
 			false,               // wechatOAuthMock
 			false,               // wechatPayMock
 			"dev",               // appEnv
@@ -786,7 +792,7 @@ func newUsageTokenTestEngine(t *testing.T, fake *fakeUsageTokenRepo) (*gin.Engin
 		nil, nil, // providerTokenSvc, quoteSvc
 		nil,      // chatSvc
 		nil,      // chatAccessLog
-		nil, nil, // githubOAuthSvc, wechatOAuthSvc
+		nil, nil, nil, // githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc
 		false, // wechatOAuthMock
 		false, // wechatPayMock
 		"dev", // appEnv
@@ -1080,7 +1086,7 @@ func setupV1Router(t *testing.T, accessOps *httpapi.AccessOps) *gin.Engine {
 		nil, nil, // providerTokenSvc, quoteSvc
 		nil,      // chatSvc
 		nil,      // chatAccessLog
-		nil, nil, // githubOAuthSvc, wechatOAuthSvc
+		nil, nil, nil, // githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc
 		false, // wechatOAuthMock
 		false, // wechatPayMock
 		"dev", // appEnv

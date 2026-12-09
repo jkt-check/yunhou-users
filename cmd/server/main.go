@@ -678,12 +678,13 @@ func main() {
 
 	githubOAuthSvc := service.NewGitHubOAuthService(cfg.OAuthStateSecret)
 	wechatOAuthSvc := service.NewWeChatOAuthService(cfg.OAuthStateSecret)
+	googleOAuthSvc := service.NewGoogleOAuthService(cfg.OAuthStateSecret)
 
 	router.Setup(rootCtx, engine, db,
 		appRepo, auditLogRepo, userRepo, identityRepo, planRepo, subRepo, sessionRepo,
 		tokenSvc, authSvc, subSvc, planSvc,
 		paymentSvc, webhookVerifier, []byte(cfg.WeChatAPIv3Key),
-		providerTokenSvc, quoteSvc, chatSvc, chatAccessLog, githubOAuthSvc, wechatOAuthSvc,
+		providerTokenSvc, quoteSvc, chatSvc, chatAccessLog, githubOAuthSvc, wechatOAuthSvc, googleOAuthSvc,
 		cfg.WeChatOAuthMock, cfg.WeChatPayMock, cfg.AppEnv, usageSvc, usageTokenSvc, adminModelsHandler, adminOps, accessOps,
 		service.NewLLMUsageService(llmUsageRepo), relayHandler, adminOpsSvc, adminUsersSvc,
 		cfg.DashboardAppIDs)

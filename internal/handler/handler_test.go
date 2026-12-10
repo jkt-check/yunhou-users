@@ -1668,6 +1668,76 @@ func TestUserHandler_GetProfile(t *testing.T) {
 		}
 	})
 
+	t.Run("hydrates email from social_identities skipping blank emails", func(t *testing.T) {
+		userID := "user-email"
+		nickname := "jkt-check"
+		blank := "  "
+		email := "  user@example.com "
+		user := &model.User{ID: userID, Nickname: &nickname}
+		userRepo := &mockUserRepo{user: user}
+		identRepo := &mockIdentityRepo{
+			identities: []model.SocialIdentity{
+				{ID: "i1", UserID: userID, Provider: "wechat", ProviderUID: "wx-1", Email: nil},
+				{ID: "i2", UserID: userID, Provider: "github", ProviderUID: "gh-1", Email: &blank},
+				{ID: "i3", UserID: userID, Provider: "google", ProviderUID: "go-1", Email: &email},
+			},
+		}
+		handler := NewUserHandler(userRepo, identRepo)
+
+		router := gin.New()
+		router.GET("/profile", func(c *gin.Context) { c.Set("user_id", userID) }, handler.GetProfile)
+
+		req := httptest.NewRequest(http.MethodGet, "/profile", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", w.Code)
+		}
+		var body struct {
+			Code int        `json:"code"`
+			Data model.User `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if body.Data.Email == nil || *body.Data.Email != "user@example.com" {
+			t.Fatalf("data.email = %v, want user@example.com", body.Data.Email)
+		}
+		if user.Email != nil {
+			t.Fatalf("shared user.Email mutated to %v, want nil", user.Email)
+		}
+	})
+
+	t.Run("degrades cleanly when identity list errors", func(t *testing.T) {
+		userID := "user-ident-err"
+		user := &model.User{ID: userID}
+		userRepo := &mockUserRepo{user: user}
+		identRepo := &mockIdentityRepo{listErr: errors.New("db error")}
+		handler := NewUserHandler(userRepo, identRepo)
+
+		router := gin.New()
+		router.GET("/profile", func(c *gin.Context) { c.Set("user_id", userID) }, handler.GetProfile)
+
+		req := httptest.NewRequest(http.MethodGet, "/profile", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", w.Code)
+		}
+		var body struct {
+			Code int        `json:"code"`
+			Data model.User `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if body.Data.Email != nil {
+			t.Fatalf("data.email = %v, want nil", body.Data.Email)
+		}
+	})
+
 	t.Run("user not found", func(t *testing.T) {
 		userRepo := &mockUserRepo{findErr: sql.ErrNoRows}
 		handler := NewUserHandler(userRepo, &mockIdentityRepo{})

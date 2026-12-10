@@ -414,6 +414,91 @@ func TestAuthService_RefreshToken(t *testing.T) {
 	}
 }
 
+func TestAuthService_RefreshToken_HydratesEmail(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	seedRefresh := func(t *testing.T, sirSetup func(*mockSocialIdentityRepo), user *model.User) *LoginResponse {
+		t.Helper()
+		ur := newMockUserRepo()
+		sir := newMockSocialIdentityRepo()
+		pr := newMockPlanRepo()
+		sr := newMockSubscriptionRepo()
+		ssr := newMockSessionRepo()
+		ar := newMockAppRepo()
+
+		pr.plans["free"] = &model.Plan{ID: "free", Name: "Free", Apps: []string{"intl-website"}, IsActive: true}
+		ur.users[user.ID] = user
+		ssr.sessions["sess-1"] = &model.Session{
+			ID:           "sess-1",
+			UserID:       user.ID,
+			AppID:        "intl-website",
+			SessionType:  "refresh",
+			RefreshToken: hashToken("refresh-tok"),
+			Scope:        []string{"intl-website"},
+			ExpiresAt:    time.Now().Add(time.Hour),
+		}
+		ssr.byToken[ssr.sessions["sess-1"].RefreshToken] = ssr.sessions["sess-1"]
+		ar.seedActive("intl-website", "Intl")
+		if sirSetup != nil {
+			sirSetup(sir)
+		}
+
+		tokenSvc := newTokenServiceWithMocks(ssr, sr)
+		authSvc := NewAuthService(ur, sir, pr, sr, ssr, ar, tokenSvc)
+		resp, err := authSvc.RefreshToken(ctx, "refresh-tok", "intl-website")
+		if err != nil {
+			t.Fatalf("RefreshToken failed: %v", err)
+		}
+		return resp
+	}
+
+	t.Run("hydrates trimmed email from identities and skips nil/blank entries", func(t *testing.T) {
+		blank := "   "
+		paddedEmail := "  google-user@example.com  "
+		u := &model.User{ID: "u-1", Status: "active"}
+		resp := seedRefresh(t, func(sir *mockSocialIdentityRepo) {
+			sir.byUserID["u-1"] = []model.SocialIdentity{
+				{ID: "id-1", UserID: "u-1", Provider: "wechat", ProviderUID: "wx-1", Email: nil},
+				{ID: "id-2", UserID: "u-1", Provider: "github", ProviderUID: "gh-1", Email: &blank},
+				{ID: "id-3", UserID: "u-1", Provider: "google", ProviderUID: "go-1", Email: &paddedEmail},
+			}
+		}, u)
+
+		if resp.User.Email == nil || *resp.User.Email != "google-user@example.com" {
+			t.Fatalf("resp.User.Email = %v, want google-user@example.com", resp.User.Email)
+		}
+		if u.Email != nil {
+			t.Fatalf("shared user.Email mutated to %v, want nil", u.Email)
+		}
+	})
+
+	t.Run("leaves email nil when all identities have nil or blank email", func(t *testing.T) {
+		empty := ""
+		u := &model.User{ID: "u-2", Status: "active"}
+		resp := seedRefresh(t, func(sir *mockSocialIdentityRepo) {
+			sir.byUserID["u-2"] = []model.SocialIdentity{
+				{ID: "id-wx", UserID: "u-2", Provider: "wechat", ProviderUID: "wx-2", Email: &empty},
+			}
+		}, u)
+
+		if resp.User.Email != nil {
+			t.Fatalf("resp.User.Email = %v, want nil", resp.User.Email)
+		}
+	})
+
+	t.Run("degrades gracefully when ListByUserID fails", func(t *testing.T) {
+		u := &model.User{ID: "u-3", Status: "active"}
+		resp := seedRefresh(t, func(sir *mockSocialIdentityRepo) {
+			sir.listByUserErr = errors.New("db unavailable")
+		}, u)
+
+		if resp.User.Email != nil {
+			t.Fatalf("resp.User.Email = %v, want nil", resp.User.Email)
+		}
+	})
+}
+
 // TestAuthService_RefreshToken_RotationGrace covers the lost-response retry
 // window (kaya on a flaky network): when a rotation commits but the response
 // never reaches the client, the client's retry presents the OLD token, whose

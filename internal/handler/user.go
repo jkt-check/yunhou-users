@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/yunhou/users/internal/middleware"
 	"github.com/yunhou/users/internal/model"
+	"github.com/yunhou/users/internal/service"
 )
 
 type UserRepoInterface interface {
@@ -46,7 +47,9 @@ func (h *UserHandler) GetProfile(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "failed to load profile"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"code": 0, "data": user})
+	profile := *user
+	profile.Email = service.HydrateUserEmail(c.Request.Context(), user.Email, userID, h.identityRepo, "get profile")
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": &profile})
 }
 
 func (h *UserHandler) UpdateProfile(c *gin.Context) {

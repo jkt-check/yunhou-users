@@ -61,6 +61,7 @@ type mockSocialIdentityRepo struct {
 	createErr      error
 	findErr        error
 	findByEmailErr error
+	listByUserErr  error
 	deleteErr      error
 	countByUserErr error
 }
@@ -106,6 +107,9 @@ func (m *mockSocialIdentityRepo) FindByEmail(_ context.Context, email string) ([
 }
 
 func (m *mockSocialIdentityRepo) ListByUserID(_ context.Context, userID string) ([]model.SocialIdentity, error) {
+	if m.listByUserErr != nil {
+		return nil, m.listByUserErr
+	}
 	return m.byUserID[userID], nil
 }
 

@@ -260,6 +260,41 @@ func (s *AuthService) LoginWithProfile(ctx context.Context, req LoginWithProfile
 	return resp, nil
 }
 
+// IdentityEmailLister is the minimal slice of SocialIdentityRepo needed
+// to hydrate a user's display email from their linked social identities.
+type IdentityEmailLister interface {
+	ListByUserID(ctx context.Context, userID string) ([]model.SocialIdentity, error)
+}
+
+// HydrateUserEmail resolves a non-empty, trimmed display email without
+// mutating existing user structs. Because the `users` table does not store
+// an email column, RefreshToken and GetProfile fall back best-effort to
+// `social_identities` when `existing` is nil or blank.
+func HydrateUserEmail(ctx context.Context, existing *string, userID string, lister IdentityEmailLister, logContext string) *string {
+	if existing != nil {
+		if trimmed := strings.TrimSpace(*existing); trimmed != "" {
+			return &trimmed
+		}
+	}
+	if lister == nil || userID == "" {
+		return nil
+	}
+	identities, err := lister.ListByUserID(ctx, userID)
+	if err != nil {
+		log.Printf("%s: list identities for user %s: %v", logContext, userID, err)
+		return nil
+	}
+	for i := range identities {
+		if identities[i].Email == nil {
+			continue
+		}
+		if trimmed := strings.TrimSpace(*identities[i].Email); trimmed != "" {
+			return &trimmed
+		}
+	}
+	return nil
+}
+
 // isIntlAuthProvider reports whether the OAuth provider belongs to the
 // international surface (github / google). WeChat is cn-only and never
 // emits intl PostHog events.
@@ -974,13 +1009,15 @@ func (s *AuthService) RefreshToken(ctx context.Context, refreshToken, appID stri
 		return nil, ErrInvalidRefreshToken
 	}
 
+	userEmail := HydrateUserEmail(ctx, user.Email, user.ID, s.identityRepo, "refresh token")
+
 	return &LoginResponse{
 		AccessToken:  accessToken,
 		RefreshToken: newRefreshTokenRaw,
 		User: UserInfo{
 			ID:        user.ID,
 			Nickname:  user.Nickname,
-			Email:     user.Email,
+			Email:     userEmail,
 			AvatarURL: user.AvatarURL,
 		},
 		Subscription: &SubscriptionInfo{

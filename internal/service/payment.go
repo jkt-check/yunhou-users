@@ -171,8 +171,9 @@ type PaymentService struct {
 
 	// paddle is optional; nil deployments refuse paddle orders at
 	// providerPreAuth, mirroring the wechat client contract.
-	paddle       paddleClient
-	paddlePrices map[string]string // plan_id → Paddle price_id (PADDLE_PRICES_JSON)
+	paddle                 paddleClient
+	paddlePrices           map[string]string // plan_id → price_id for new checkouts and upgrades
+	paddleLegacyPricePlans map[string]string // historical price_id → plan_id for reconciliation
 
 	// confirmVerifier, when non-nil, replaces the upstream verification
 	// Confirm runs before marking an order paid. Production leaves it nil
@@ -367,6 +368,11 @@ func (s *PaymentService) SetPaddleClient(c paddleClient) { s.paddle = c }
 // PADDLE_PRICES_JSON.
 func (s *PaymentService) SetPaddlePrices(m map[string]string) { s.paddlePrices = m }
 
+// SetPaddleLegacyPricePlans preserves webhook reconciliation after repricing.
+func (s *PaymentService) SetPaddleLegacyPricePlans(m map[string]string) {
+	s.paddleLegacyPricePlans = m
+}
+
 // enqueueBenefitSync appends one entitlement-sync message inside the
 // caller's payment transaction. A nil benefitSync (unit tests) or a fake
 // tx skips silently; a real enqueue failure aborts the caller's
@@ -479,7 +485,7 @@ func orderTouchesBenefits(o *model.Order, productCode string) bool {
 }
 
 // deriveMerchantRefundNo 从支付 ID + 客户端幂等键确定性派生商户退款单号
-//（评审轮2 N2）。微信/支付宝以商户退款单号为退款幂等键：同笔支付同键
+// （评审轮2 N2）。微信/支付宝以商户退款单号为退款幂等键：同笔支付同键
 // 重试必得同号，渠道侧幂等兜底崩溃重试窗口的双退款。"mrn_" + sha256 hex
 // 前 40 位 = 44 字符，低于渠道 64 字符单号上限。
 // 评审轮3 Critical-1：派生输入必须含 paymentID——refunds 表有全局

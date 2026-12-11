@@ -163,6 +163,9 @@ type Config struct {
 	// orders refused at runtime (ErrPaddlePriceNotConfigured).
 	PaddlePricesJSON string
 	PaddlePrices     map[string]string
+	// Historical Paddle price ID → plan ID mappings are used only by webhooks.
+	PaddleLegacyPricePlansJSON string
+	PaddleLegacyPricePlans     map[string]string
 
 	// Order expiry: how long a pending order is valid before the sweeper
 	// flips it to 'expired'. Default 30 min per design doc §"v1 decisions".
@@ -369,12 +372,13 @@ func Load() *Config {
 		PaypalClientID:         os.Getenv("PAYPAL_CLIENT_ID"),
 		PaypalClientSecret:     os.Getenv("PAYPAL_CLIENT_SECRET"),
 
-		PaddleEnv:           envOr("PADDLE_ENV", ""),
-		PaddleAPIKey:        os.Getenv("PADDLE_API_KEY"),
-		PaddleWebhookSecret: os.Getenv("PADDLE_WEBHOOK_SECRET"),
-		PaddleClientToken:   os.Getenv("PADDLE_CLIENT_TOKEN"),
-		PaddleMock:          os.Getenv("PADDLE_MOCK") == "1",
-		PaddlePricesJSON:    os.Getenv("PADDLE_PRICES_JSON"),
+		PaddleEnv:                  envOr("PADDLE_ENV", ""),
+		PaddleAPIKey:               os.Getenv("PADDLE_API_KEY"),
+		PaddleWebhookSecret:        os.Getenv("PADDLE_WEBHOOK_SECRET"),
+		PaddleClientToken:          os.Getenv("PADDLE_CLIENT_TOKEN"),
+		PaddleMock:                 os.Getenv("PADDLE_MOCK") == "1",
+		PaddlePricesJSON:           os.Getenv("PADDLE_PRICES_JSON"),
+		PaddleLegacyPricePlansJSON: os.Getenv("PADDLE_LEGACY_PRICE_PLANS_JSON"),
 
 		OrderExpiryDuration: parseDurationOr(envOr("ORDER_EXPIRY_DURATION", "30m"), 30*time.Minute),
 		SweeperInterval:     parseDurationOr(envOr("SWEEPER_INTERVAL", "1m"), 1*time.Minute),
@@ -809,6 +813,18 @@ func (c *Config) Validate() error {
 			return errors.New("PADDLE_PRICES_JSON must not be empty when PADDLE_ENV is set")
 		}
 		c.PaddlePrices = m
+	}
+	if c.PaddleLegacyPricePlansJSON != "" {
+		var legacy map[string]string
+		if err := json.Unmarshal([]byte(c.PaddleLegacyPricePlansJSON), &legacy); err != nil {
+			return fmt.Errorf("PADDLE_LEGACY_PRICE_PLANS_JSON must be a JSON object of price_id → plan_id: %w", err)
+		}
+		for priceID, planID := range legacy {
+			if !strings.HasPrefix(priceID, "pri_") || c.PaddlePrices[planID] == "" {
+				return errors.New("PADDLE_LEGACY_PRICE_PLANS_JSON must map Paddle price IDs to configured plans")
+			}
+		}
+		c.PaddleLegacyPricePlans = legacy
 	}
 	// APIv3Key is 32 bytes exactly — used both as the HMAC key for
 	// inbound signature verification and as the AES-GCM key for resource

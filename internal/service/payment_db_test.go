@@ -342,6 +342,66 @@ func TestPaymentService_CreateOrder_PaypalTrialSubExempt(t *testing.T) {
 	}
 }
 
+func TestPaymentService_Paddle_TrialConvertsToEitherIntlPlan(t *testing.T) {
+	db := setupPaymentDB(t)
+	ctx := context.Background()
+	plans := repo.NewPlanRepo(db)
+	planSvc := NewPlanService(plans, repo.NewAppRepo(db), nil)
+	subs := repo.NewSubscriptionRepo(db)
+	svc := newTestPaymentService(t, db)
+	client := &stubPaddle{txnID: "txn_db_intl", checkout: "https://yunhou.ai/checkout?_ptxn=txn_db_intl"}
+	svc.SetPaddleClient(client)
+	svc.SetPaddlePrices(map[string]string{"monthly": "pri_monthly", "yearly": "pri_yearly"})
+	if _, err := db.ExecContext(ctx, `
+		UPDATE plans SET currency = 'USD', apps = '{intl-website,caksur-intl}'
+		WHERE id IN ('trial', 'monthly', 'yearly')
+	`); err != nil {
+		t.Fatalf("set international plan scope: %v", err)
+	}
+
+	for _, tc := range []struct {
+		planID string
+		amount float64
+	}{
+		{"monthly", 3.99},
+		{"yearly", 39.90},
+	} {
+		t.Run(tc.planID, func(t *testing.T) {
+			uid := seedUser(t, db)
+			if _, err := db.ExecContext(ctx, `UPDATE plans SET price = $1 WHERE id = $2`, tc.amount, tc.planID); err != nil {
+				t.Fatalf("set price: %v", err)
+			}
+			seedActiveSub(t, db, uid, "trial", time.Now().Add(7*24*time.Hour))
+			order, err := svc.CreateOrder(ctx, uid, tc.planID, "paddle", nil)
+			if err != nil {
+				t.Fatalf("create order during trial: %v", err)
+			}
+			if order.Amount != tc.amount || order.Currency != "USD" || client.gotPrice != "pri_"+tc.planID {
+				t.Fatalf("checkout amount = %v %s, Paddle price id = %q", order.Amount, order.Currency, client.gotPrice)
+			}
+			if _, err := svc.OnWebhook(ctx, WebhookEvent{
+				Channel: "paddle", EventID: "evt_" + tc.planID, EventType: "transaction.completed",
+				TransactionID: "txn_" + tc.planID, ExternalSubscriptionID: "sub_" + tc.planID,
+				OrderID: order.ID, Amount: tc.amount, Currency: "USD", RawPayload: json.RawMessage(`{}`),
+			}); err != nil {
+				t.Fatalf("settle Paddle order: %v", err)
+			}
+			paid, err := subs.FindActiveByUserAndProduct(ctx, uid, model.ProductKayaMembership)
+			if err != nil {
+				t.Fatalf("lookup paid subscription: %v", err)
+			}
+			if paid.PlanID != tc.planID || !paid.AutoRenew {
+				t.Fatalf("subscription = %+v, want auto-renewing %s", paid, tc.planID)
+			}
+			for _, appID := range []string{"intl-website", "caksur-intl"} {
+				if !planSvc.CheckAppAccess(ctx, paid, appID) {
+					t.Errorf("%s subscription did not grant access to %s", tc.planID, appID)
+				}
+			}
+		})
+	}
+}
+
 // TestPaymentService_CreateOrder_PaddlePendingOrderRejected pins the
 // pending-order half of the double-subscription guard (2026-10 review):
 // the active-sub check (TestPaymentService_CreateOrder_PaypalActiveSubRejected)
@@ -3683,13 +3743,18 @@ func TestPaymentService_OnWebhook_PaddleRenewal_Success(t *testing.T) {
 	uid := seedUser(t, db)
 	extSubID := "sub_paddle_" + mustNewUUID()[:8]
 	subID := seedPaddleSub(t, db, uid, extSubID, time.Now().Add(15*24*time.Hour))
+	if _, err := db.ExecContext(context.Background(), `UPDATE plans SET price = 3.99, currency = 'USD' WHERE id = 'monthly'`); err != nil {
+		t.Fatalf("set new monthly price: %v", err)
+	}
 
 	next := time.Now().Add(45 * 24 * time.Hour).UTC().Truncate(time.Second)
 	svc.SetPaddleClient(&stubPaddle{next: &next})
 
 	txnID := "txn_pd_renew_" + mustNewUUID()[:8]
-	_, err := svc.OnWebhook(context.Background(),
-		paddleRenewalEvent("evt-pd-renew-"+mustNewUUID()[:8], txnID, extSubID))
+	event := paddleRenewalEvent("evt-pd-renew-"+mustNewUUID()[:8], txnID, extSubID)
+	// A subscription on the original Paddle price can renew after repricing.
+	event.Amount, event.Currency = 9.99, "USD"
+	_, err := svc.OnWebhook(context.Background(), event)
 	if err != nil {
 		t.Fatalf("OnWebhook paddle renewal: %v", err)
 	}

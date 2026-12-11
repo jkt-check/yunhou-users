@@ -824,6 +824,11 @@ func (c *Config) Validate() error {
 				return errors.New("PADDLE_LEGACY_PRICE_PLANS_JSON must map Paddle price IDs to configured plans")
 			}
 		}
+		for planID, priceID := range c.PaddlePrices {
+			if legacyPlan := legacy[priceID]; legacyPlan != "" && legacyPlan != planID {
+				return errors.New("PADDLE_LEGACY_PRICE_PLANS_JSON cannot assign a current Paddle price to a different plan")
+			}
+		}
 		c.PaddleLegacyPricePlans = legacy
 	}
 	// APIv3Key is 32 bytes exactly — used both as the HMAC key for

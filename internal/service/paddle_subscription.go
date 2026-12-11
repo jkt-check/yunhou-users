@@ -401,11 +401,11 @@ func (s *PaymentService) onPaddleChargebackUnhandled(ctx context.Context, e Webh
 }
 
 // planIDForSubscriptionPrices reverse-maps Paddle price ids (from a
-// subscription.updated payload's items) through the operator's
-// PADDLE_PRICES map to a local plan_id. Returns "" when no price matches
+// subscription.updated payload's items) through current and historical
+// mappings to a local plan ID. Returns "" when no price matches
 // or the mapping is ambiguous (two plans sharing a price) — callers skip
 // the plan sync in both cases but never error.
-func planIDForSubscriptionPrices(prices map[string]string, priceIDs []string) string {
+func planIDForSubscriptionPrices(prices, legacyPricePlans map[string]string, priceIDs []string) string {
 	if len(priceIDs) == 0 {
 		return ""
 	}
@@ -422,6 +422,14 @@ func planIDForSubscriptionPrices(prices map[string]string, priceIDs []string) st
 			return "" // ambiguous
 		}
 		match = planID
+	}
+	for _, priceID := range priceIDs {
+		if planID := legacyPricePlans[priceID]; planID != "" {
+			if match != "" && match != planID {
+				return ""
+			}
+			match = planID
+		}
 	}
 	return match
 }
@@ -507,7 +515,7 @@ func (s *PaymentService) onPaddleSubscriptionUpdated(ctx context.Context, e Webh
 	// can never regress plan_id.
 	if sub.Status == "active" {
 		stale := e.OccurredAt != nil && e.OccurredAt.Before(sub.UpdatedAt)
-		planID := planIDForSubscriptionPrices(s.paddlePrices, e.PriceIDs)
+		planID := planIDForSubscriptionPrices(s.paddlePrices, s.paddleLegacyPricePlans, e.PriceIDs)
 		switch {
 		case planID != "" && planID != sub.PlanID && !stale:
 			if _, err := tx.ExecContext(ctx, `

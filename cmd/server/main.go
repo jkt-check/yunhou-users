@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -149,6 +150,11 @@ func main() {
 	// Docker HEALTHCHECK calls the binary with `-healthcheck`. We handle it
 	// here, after DB is ready, and exit before the HTTP server starts.
 	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
+		// The deployment checks this marker on the candidate and its rollback
+		// image before switching the live catalog to new Paddle price IDs.
+		if len(os.Args) > 2 && os.Args[2] == "-paddle-price-cutover" && len(cfg.PaddleLegacyPricePlans) > 0 {
+			fmt.Println("paddle-price-cutover-ready")
+		}
 		runHealthcheck(db)
 	}
 
@@ -206,6 +212,7 @@ func main() {
 	if len(cfg.PaddlePrices) > 0 {
 		paymentSvc.SetPaddlePrices(cfg.PaddlePrices)
 	}
+	paymentSvc.SetPaddleLegacyPricePlans(cfg.PaddleLegacyPricePlans)
 	paymentSvc.SetMetrics(service.NewPaymentMetrics(prometheus.DefaultRegisterer, cfg.AppEnv))
 	paymentSvc.SetAnalytics(analyticsEmitter)
 

@@ -1680,6 +1680,36 @@ func TestValidate_PaddlePricesParse(t *testing.T) {
 	}
 }
 
+func TestValidate_PaddleLegacyPricePlans(t *testing.T) {
+	t.Parallel()
+	cfg := validPaddleConfig()
+	cfg.PaddleLegacyPricePlansJSON = `{"pri_old_monthly":"monthly_usd"}`
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("validate legacy mapping: %v", err)
+	}
+	if got := cfg.PaddleLegacyPricePlans["pri_old_monthly"]; got != "monthly_usd" {
+		t.Fatalf("legacy monthly mapping = %q", got)
+	}
+	cfg.PaddleLegacyPricePlansJSON = `{"pri_old_monthly":"missing_plan"}`
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "PADDLE_LEGACY_PRICE_PLANS_JSON") {
+		t.Fatalf("expected unmapped legacy plan error, got %v", err)
+	}
+}
+
+func TestValidate_PaddleLegacyPricePlans_CurrentPriceOverlap(t *testing.T) {
+	t.Parallel()
+	cfg := validPaddleConfig()
+	cfg.PaddlePricesJSON = `{"monthly":"pri_current_monthly","yearly":"pri_current_yearly"}`
+	cfg.PaddleLegacyPricePlansJSON = `{"pri_current_monthly":"monthly"}`
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("same-plan alias should be valid: %v", err)
+	}
+	cfg.PaddleLegacyPricePlansJSON = `{"pri_current_monthly":"yearly"}`
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "different plan") {
+		t.Fatalf("expected conflicting legacy alias error, got %v", err)
+	}
+}
+
 func TestValidate_PaddleMockProductionGate(t *testing.T) {
 	t.Parallel()
 

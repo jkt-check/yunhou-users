@@ -431,6 +431,25 @@ func TestOnWebhook_PaddleSubscriptionUpdated_PlanSync(t *testing.T) {
 	}
 }
 
+func TestOnWebhook_PaddleSubscriptionUpdated_LegacyPrice(t *testing.T) {
+	db := setupPaymentDB(t)
+	svc := newTestPaymentService(t, db)
+	svc.SetPaddlePrices(map[string]string{"monthly": "pri_new_monthly", "yearly": "pri_new_yearly"})
+	svc.SetPaddleLegacyPricePlans(map[string]string{"pri_old_monthly": "monthly", "pri_old_yearly": "yearly"})
+	uid := seedUser(t, db)
+	extSubID := "sub_legacy_price_" + mustNewUUID()[:8]
+	subID := seedChannelSub(t, db, uid, "yearly", "active", extSubID, "paddle", true, time.Now().Add(15*24*time.Hour))
+
+	e := paddleUpdatedEvent("evt-pd-legacy-"+mustNewUUID()[:8], extSubID)
+	e.PriceIDs = []string{"pri_old_monthly"}
+	if _, err := svc.OnWebhook(context.Background(), e); err != nil {
+		t.Fatalf("OnWebhook subscription.updated: %v", err)
+	}
+	if planID, _, _, _ := readChannelState(t, db, subID); planID != "monthly" {
+		t.Errorf("plan_id = %q, want monthly", planID)
+	}
+}
+
 // Unknown price_id: plan must NOT be touched, but the event still acks
 // (scheduled-cancel flips in the same event would still apply).
 func TestOnWebhook_PaddleSubscriptionUpdated_UnknownPrice(t *testing.T) {

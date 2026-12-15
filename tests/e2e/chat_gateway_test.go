@@ -736,6 +736,33 @@ func TestChatFacade_GatewayPathWithEntitlement(t *testing.T) {
 	}
 }
 
+func TestChatFacade_EntitlementNotReady(t *testing.T) {
+	engine, db, store := setupChatFacadeE2E(t, newChatStubUpstream(t), nil)
+	login := loginAndGetTokens(t, engine, "chat-pending", "yundian")
+	seedMembershipSub(t, db, login.User.ID)
+	check := func() {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/chat/models", nil)
+		req.Header.Set("Authorization", "Bearer "+login.AccessToken)
+		get := httptest.NewRecorder()
+		engine.ServeHTTP(get, req)
+		post := chatPost(t, engine, login.AccessToken, map[string]any{
+			"messages": []map[string]any{{"role": "user", "content": "hi"}},
+		})
+		const want = `{"code":403,"data":null,"message":"active subscription with access to this app is required","reason":"entitlement_not_ready"}`
+		for _, response := range []*httptest.ResponseRecorder{get, post} {
+			if response.Code != http.StatusForbidden || response.Body.String() != want {
+				t.Errorf("pending grant: %d %s", response.Code, response.Body)
+			}
+		}
+	}
+	check() // missing billing account
+	if _, err := store.EnsureBillingAccount(context.Background(), login.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	check() // account exists, no active grant
+}
+
 func TestChatFacade_ModelsPickerContract(t *testing.T) {
 	up := newChatStubUpstream(t)
 	engine, db, store := setupChatFacadeE2E(t, up, nil)
@@ -749,15 +776,14 @@ func TestChatFacade_ModelsPickerContract(t *testing.T) {
 		return w
 	}
 
-	// N4a：无计费账户（从未购买/获赠）→ 403，envelope 与 legacy
-	// ErrChatNoAccess 逐字节一致（不再是 200 空列表）。
+	// No membership: subscription_required takes precedence over a missing account.
 	w := newReq()
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("GET /chat/models = %d, want 403: %s", w.Code, w.Body.String())
 	}
-	const wantNoAcctBody = `{"code":403,"data":null,"message":"active subscription with access to this app is required"}`
-	if w.Body.String() != wantNoAcctBody {
-		t.Errorf("no-account envelope = %s, want byte-exact legacy shape %s", w.Body.String(), wantNoAcctBody)
+	const wantNoMembership = `{"code":403,"data":null,"message":"active subscription with access to this app is required","reason":"subscription_required"}`
+	if w.Body.String() != wantNoMembership {
+		t.Errorf("no-membership envelope = %s, want %s", w.Body.String(), wantNoMembership)
 	}
 
 	// 有权益 → 候选分支对齐形状 {id, display_name, provider, default,
@@ -1281,7 +1307,7 @@ func caseChatContractErrorMatrix(t *testing.T, env *chatContractEnv) {
 			token:      "JWT",
 			body:       map[string]any{"messages": []map[string]any{{"role": "user", "content": "hi"}}},
 			wantStatus: http.StatusForbidden,
-			wantBody:   `{"code":403,"data":null,"message":"active subscription with access to this app is required"}`,
+			wantBody:   `{"code":403,"data":null,"message":"active subscription with access to this app is required","reason":"subscription_required"}`,
 			wantErr:    "active subscription with access to this app is required",
 		},
 		{
@@ -1507,7 +1533,7 @@ func caseChatContractModels(t *testing.T, env *chatContractEnv) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("GET /chat/models (no access) = %d, want 403: %s", w.Code, w.Body.String())
 	}
-	const want403 = `{"code":403,"data":null,"message":"active subscription with access to this app is required"}`
+	const want403 = `{"code":403,"data":null,"message":"active subscription with access to this app is required","reason":"subscription_required"}`
 	if w.Body.String() != want403 {
 		t.Errorf("no-access /chat/models envelope = %s, want byte-exact %s", w.Body.String(), want403)
 	}
@@ -1914,7 +1940,7 @@ func TestChatCodexContract(t *testing.T) {
 			env.db.MustExec("UPDATE plans SET chat_models=ARRAY['another-model'] WHERE id='monthly'")
 			w = post(map[string]any{"model": env.defaultModelID, "messages": messages})
 			env.db.MustExec("UPDATE plans SET chat_models=NULL WHERE id='monthly'")
-			if w.Code != 403 || !strings.Contains(w.Body.String(), `"message":"model not allowed"`) {
+			if w.Code != 403 || !strings.Contains(w.Body.String(), `"message":"model not allowed"`) || !strings.Contains(w.Body.String(), `"reason":"model_not_allowed"`) {
 				t.Fatalf("denied model: %d %s", w.Code, w.Body)
 			}
 			for _, tc := range []struct {
@@ -1937,7 +1963,7 @@ func TestChatCodexContract(t *testing.T) {
 				req.Header.Set("Authorization", "Bearer "+login.AccessToken)
 				env.engine.ServeHTTP(models, req)
 				for _, response := range []*httptest.ResponseRecorder{w, models, post(map[string]any{"model": "gone", "messages": messages})} {
-					if response.Code != 403 || !strings.Contains(response.Body.String(), "active subscription") {
+					if response.Code != 403 || !strings.Contains(response.Body.String(), "active subscription") || !strings.Contains(response.Body.String(), `"reason":"subscription_expired"`) {
 						t.Fatalf("%s: %d %s", plan, response.Code, response.Body)
 					}
 				}

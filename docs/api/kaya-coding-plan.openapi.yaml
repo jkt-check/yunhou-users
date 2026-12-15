@@ -1403,7 +1403,18 @@ paths:
                             type: array
                             items: { $ref: "#/components/schemas/KayaModelEntry" }
         "401": { description: 未认证（JWT 缺失/失效） }
-        "403": { description: 无有效订阅（403，picker 隐藏选择器） }
+        "403":
+          description: 订阅或模型权益不可用，按顶层 reason 区分。旧服务可省略 reason。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      reason:
+                        type: string
+                        enum: [subscription_required, subscription_expired, entitlement_not_ready]
         "503": { description: "目录冷启动无已验证快照（Retry-After: 5）" }
 
 components:

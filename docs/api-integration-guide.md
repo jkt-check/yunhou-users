@@ -856,8 +856,8 @@ data: {"object":"chat.completion.chunk","choices":[{"delta":{},"finish_reason":"
 | 400 | `unknown chat model` | `model` 字段不在服务端目录中 |
 | 400 | `chat request shape is not supported by the selected model` | 消息历史不满足所选模型的协议约束（仅 Anthropic 协议模型：剔除 system 后历史为空，或首条非 system 消息不是 user 轮） |
 | 401 | `missing or invalid authorization header` / `invalid or expired token` | 未携带或无效 JWT（由 `JWTAuth` 中间件统一返回） |
-| 403 | `active subscription with access to this app is required` | 无有效订阅，或 Plan 未激活，或 `plan.apps` 不含 JWT `app_id` |
-| 403 | `chat model is not allowed for the current plan` | 订阅有效，但该 Plan 的 `chat_models` 白名单不含请求的模型 |
+| 403 | `active subscription with access to this app is required` | 订阅或模型权益未满足，按下表的顶层 `reason` 区分 |
+| 403 | `model not allowed` | 套餐或模型权益不含所选模型 |
 | 404 | `chat is not enabled` | 服务端未配置 `LLM_PROVIDERS_JSON` 且未配置 `DEEPSEEK_API_KEY` |
 | 429 | `too many requests` | 触发每 IP 限流桶（10 次/秒，突发 20） |
 | 429 | `chat upstream rate limit exceeded` | 上游限流——该 provider 所有可用 key 均被上游限流（冷却中的 key 仍会被取出尝试，返回 429 即最后一次尝试仍被上游 429） |
@@ -868,6 +868,21 @@ data: {"object":"chat.completion.chunk","choices":[{"delta":{},"finish_reason":"
 | 502 | `chat request rejected by upstream` | 上游 4xx（非 429）拒绝请求——重试同样的请求必败，但改写请求后可能成功。此时 `data` 不为 null，携带结构化上游信息：`upstream_status`（真实上游状态码）、`upstream_code`（归一化分类：`context_length_exceeded` 上下文超长 / `content_filter` 内容审核拦截 / `insufficient_balance` 上游余额不足 / `invalid_request` 其他请求问题）、`upstream_message`（脱敏截断后的上游错误消息，约 300 字节） |
 | 502 | `chat upstream error` | 上游 5xx 或网络错误（该 provider 所有可用 key 均已尝试） |
 | 503 | `chat configuration unavailable` | **服务端配置**不可用：已发布目录里该模型没有可调度路由（例如其路由带着未实现的 `pool_strategy`），或当前权益策略带未实现的 `overage_policy=clamp_if_declared`。请求从未出站、不计费；**不带 `Retry-After`** —— 配置不会自愈，重试没有意义（运营修好目录并重新 publish 后恢复，见 `docs/runbooks/kaya-coding-plan-operations.md`「配置支持集（T7）」） |
+
+**Chat 403 的顶层 `reason`** 适用于 `POST /chat` 和 `GET /chat/models`。HTTP 状态、`code`、`message` 和 `data` 均保持原值。
+
+```json
+{"code":403,"data":null,"message":"active subscription with access to this app is required","reason":"entitlement_not_ready"}
+```
+
+| reason | 含义 | 客户端处理 |
+|---|---|---|
+| `subscription_expired` | 订阅或试用已到期 | 提示续费 |
+| `subscription_required` | 未开通有效订阅，或套餐不支持当前应用 | 查看套餐和应用权限 |
+| `entitlement_not_ready` | 订阅校验通过，但计费账户不可用或无有效非 PAYG 模型权益 | 稍后重试，持续出现时联系支持 |
+| `model_not_allowed` | 模型在目录中，但套餐或有效权益不允许使用 | 刷新模型列表，选择有权限的模型 |
+
+旧服务没有 `reason`，或收到未知值时，提示暂时无法访问并刷新订阅信息。仅凭 403 无法判定过期。
 
 **客户端重试指引**：503 `chat configuration unavailable` → **不要重试**（服务端配置问题，重试不会自愈；见 `docs/runbooks/kaya-coding-plan-operations.md`「配置支持集（T7）」）；400 → 修正请求体后再试（不要原样重试）；429 → 指数退避重试（**例外**：`chat request rejected by a usage limit (insufficient_capacity)` 与 `too many concurrent chat streams` 的正确处理是**等待在途流结束**，`(quota_exceeded)` / `(insufficient_balance)` 需要充值或换套餐，原样重试必败）；502 `chat request rejected by upstream` → 按 `data.upstream_code` 分类处理：`context_length_exceeded` → 裁剪会话历史后重试（改写后的请求可能成功）；`insufficient_balance` / `content_filter` / `invalid_request` → 原样重试必败，需引导用户调整；502 `chat upstream error`、流内 `{"error":...}` 事件、缺少 `[DONE]` 的流结束 → 可安全重试（服务端无状态，重试是一次独立的新调用）。
 
@@ -917,7 +932,7 @@ data: {"object":"chat.completion.chunk","choices":[{"delta":{},"finish_reason":"
 - `GET /v1/models` 保持**原生基本形状**（OpenAI `object=list`），**不带**
   这些能力字段 —— 标准协议面不扩展。
 
-错误：401（未携带/无效 JWT）、403（无有效订阅）、404（chat 未启用，同 `POST /chat`）、503（目录冷启动无已验证快照，`Retry-After: 5`）。
+错误：401（未携带/无效 JWT）、403（见上方 Chat 403 的顶层 `reason`）、404（chat 未启用，同 `POST /chat`）、503（目录冷启动无已验证快照，`Retry-After: 5`）。
 
 #### 运营侧：多模型目录配置（LLM_PROVIDERS_JSON）
 

@@ -193,6 +193,10 @@ func TestKayaModelIDsExcludeWallet(t *testing.T) {
 		t.Fatal(ids, err)
 	}
 	add(domain.SourceGrant, "bundle")
+	fs.ents = append(fs.ents, domain.Entitlement{BillingAccountID: "acct", Status: domain.EntitlementActive, SourceType: domain.SourceSubscription})
+	if ids, err := r.KayaModelIDs(context.Background(), p); err != nil || len(ids) != 0 {
+		t.Fatal("empty explicit entitlement must still suppress gifts", ids, err)
+	}
 	add(domain.SourceSubscription, "included")
 	if ids, err := r.KayaModelIDs(context.Background(), p); err != nil || len(ids) != 1 || ids[0] != "included" {
 		t.Fatal(ids, err)

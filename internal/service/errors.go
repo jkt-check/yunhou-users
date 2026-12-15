@@ -80,12 +80,15 @@ var (
 	ErrInvalidAttribution = errors.New("invalid attribution")
 
 	// Chat proxy (POST /chat → LLM upstream, SSE).
-	ErrChatNotEnabled      = errors.New("chat is not enabled")
-	ErrChatNoAccess        = errors.New("active subscription with access to this app is required")
-	ErrChatUnknownModel    = errors.New("unknown model")
-	ErrChatModelNotAllowed = errors.New("model not allowed")
-	ErrChatRequestShape    = errors.New("chat request shape is not supported by the selected model")
-	ErrChatModelNoVision   = errors.New("the selected model does not support image input")
+	ErrChatNotEnabled = errors.New("chat is not enabled")
+	ErrChatNoAccess   = errors.New("active subscription with access to this app is required")
+	// Both match the legacy access sentinel. HTTP responses keep its message.
+	ErrChatSubscriptionExpired = fmt.Errorf("%w: subscription expired", ErrChatNoAccess)
+	ErrChatEntitlementNotReady = fmt.Errorf("%w: entitlement not ready", ErrChatNoAccess)
+	ErrChatUnknownModel        = errors.New("unknown model")
+	ErrChatModelNotAllowed     = errors.New("model not allowed")
+	ErrChatRequestShape        = errors.New("chat request shape is not supported by the selected model")
+	ErrChatModelNoVision       = errors.New("the selected model does not support image input")
 	// ErrChatCapabilityUnsupported: T8 —— 请求要的能力（图片 / 显式推理档位）
 	// 在已发布目录里**没有任何部署能承载**。请求从未出站、零预占、零计费，
 	// 因此必须与「上游拒绝」（ErrChatUpstreamRejected，502）严格分开：这是
@@ -208,3 +211,20 @@ type ChatRateError struct{ RetryAfter string }
 
 func (e *ChatRateError) Error() string { return ErrChatRateLimited.Error() }
 func (e *ChatRateError) Unwrap() error { return ErrChatRateLimited }
+
+// ChatForbiddenReason is the stable top-level reason for Kaya 403 responses.
+// Match specific wrapped errors before their shared legacy sentinel.
+func ChatForbiddenReason(err error) string {
+	switch {
+	case errors.Is(err, ErrChatSubscriptionExpired):
+		return "subscription_expired"
+	case errors.Is(err, ErrChatEntitlementNotReady):
+		return "entitlement_not_ready"
+	case errors.Is(err, ErrChatModelNotAllowed):
+		return "model_not_allowed"
+	case errors.Is(err, ErrChatNoAccess):
+		return "subscription_required"
+	default:
+		return ""
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -192,7 +193,8 @@ type PaymentService struct {
 	// rules (migration 029). Nil in deployments/tests without the
 	// inference module: coding-plan orders are then refused at the
 	// benefit-config gate (fail-closed), kaya orders are unaffected.
-	benefitRepo repo.PlanBenefitRepo
+	benefitRepo   repo.PlanBenefitRepo
+	kayaChatModel string // nonempty only when the Kaya gateway is enabled
 
 	// benefitSync enqueues entitlement-sync messages into
 	// inference_outbox INSIDE the payment transaction (同事务 outbox,
@@ -349,6 +351,10 @@ type BenefitSyncOutbox interface {
 // Production calls this unconditionally; without it coding-plan orders are
 // refused (fail-closed) and kaya orders behave exactly as before.
 func (s *PaymentService) SetBenefitRepo(r repo.PlanBenefitRepo) { s.benefitRepo = r }
+
+// SetKayaChatModel requires new gateway membership orders to carry the
+// default model in the immutable grant snapshot. Legacy sales stay unchanged.
+func (s *PaymentService) SetKayaChatModel(id string) { s.kayaChatModel = id }
 
 // SetBenefitSync wires the transactional outbox enqueue used to drive
 // entitlement grants after payment state transitions.
@@ -3770,10 +3776,13 @@ func (s *PaymentService) eligibilityAndInsertOrderTx(ctx context.Context, userID
 		// coding-plan plans REQUIRE a plan_benefit_configs row in
 		// 'subscription' mode — it is the product's payment configuration
 		// (设计 §4.3: 没有配置的商品不可购买); without it paying would
-		// grant nothing, so the order is refused here. kaya-membership
-		// plans may OPTIONALLY carry a 'gift' config (bundle mapping,
-		// 设计 §4.1): paying then issues a non-stackable gift entitlement.
-		// A wrong-mode config row is an operator error and fails closed.
+		// grant nothing, so the order is refused here. Legacy memberships
+		// may bundle a gift. Gateway memberships also support a direct
+		// subscription grant keyed by the same source as trial/backfill.
+		// Migration 019: Kaya desktop signs in as yunhou-website. Other
+		// apps can sell memberships without any inference benefits.
+		gatewayMembership := s.kayaChatModel != "" && plan.ProductCode == model.ProductKayaMembership &&
+			slices.Contains(plan.Apps, "yunhou-website")
 		var benefitPolicyVersionID *string
 		var benefitModelIDs pq.StringArray
 		var benefitGrantMode string
@@ -3789,11 +3798,16 @@ func (s *PaymentService) eligibilityAndInsertOrderTx(ctx context.Context, userID
 			case cerr != nil:
 				return fmt.Errorf("read benefit config: %w", cerr)
 			default:
-				wantMode := model.BenefitGrantModeGift
-				if plan.ProductCode == model.ProductCodingPlan {
-					wantMode = model.BenefitGrantModeSubscription
-				}
-				if cfg.GrantMode != wantMode {
+				switch cfg.GrantMode {
+				case model.BenefitGrantModeSubscription:
+					if plan.ProductCode != model.ProductCodingPlan && !gatewayMembership {
+						return ErrPlanNotPurchasable
+					}
+				case model.BenefitGrantModeGift:
+					if plan.ProductCode != model.ProductKayaMembership {
+						return ErrPlanNotPurchasable
+					}
+				default:
 					return ErrPlanNotPurchasable
 				}
 				benefitPolicyVersionID = &cfg.PolicyVersionID
@@ -3803,6 +3817,11 @@ func (s *PaymentService) eligibilityAndInsertOrderTx(ctx context.Context, userID
 		} else if plan.ProductCode == model.ProductCodingPlan {
 			// No benefit-config read surface at all (unit tests / partial
 			// deployments): coding-plan orders fail closed.
+			return ErrPlanNotPurchasable
+		}
+
+		if gatewayMembership && (!slices.Contains(benefitModelIDs, s.kayaChatModel) ||
+			(len(plan.ChatModels) > 0 && !slices.Contains(plan.ChatModels, s.kayaChatModel))) {
 			return ErrPlanNotPurchasable
 		}
 

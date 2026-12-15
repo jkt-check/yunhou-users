@@ -303,7 +303,7 @@ func TestChatFacade_AllowedModels_MidPathErrorsPropagate(t *testing.T) {
 	}
 
 	// ListPublishedModels：目录加载失败 → 透传。
-	resolver = access.NewResolver(&facadeKeyStore{account: activeAccount}, nil)
+	resolver = access.NewResolver(&facadeKeyStore{account: activeAccount, ents: []domain.Entitlement{{SourceType: domain.SourceSubscription, ModelIDs: []string{"glm-4.6"}}}}, nil)
 	cat := catalog.NewService(&facadeCatalogStore{err: boom})
 	f = NewChatGatewayFacade(nil, resolver, cat, nil, "glm-4.6")
 	if _, err := f.AllowedModels(context.Background(), "u-1", "yunhou-website"); !errors.Is(err, boom) {
@@ -857,4 +857,37 @@ func TestChatFacade_AllowedModels_ImageModalitiesFollowDispatchCapability(t *tes
 	if got := byID["glm-c"].InputModalities; len(got) != 2 || got[0] != "text" || got[1] != "image" {
 		t.Errorf("glm-c InputModalities = %v, want [text image]", got)
 	}
+}
+
+func TestKayaGatewayForbiddenReasons(t *testing.T) {
+	svc, subs, plans, _ := chatTestFixture(t, nil)
+	plans.plans["monthly"] = &model.Plan{ID: "monthly", IsActive: true, Apps: []string{"yunhou-website"}}
+	ks := &facadeKeyStore{accountErr: domain.NewError(domain.CodeNotFound, "no account")}
+	snaps := stubSnapshotSource{snap: &catalog.Snapshot{Models: map[string]domain.Model{"m": {ID: "m", Lifecycle: domain.LifecycleActive}}}}
+	f := NewChatGatewayFacade(nil, access.NewResolver(ks, nil), nil, snaps, "m")
+	f.Membership = svc
+	check := func(want string) {
+		t.Helper()
+		_, _, err := f.StreamChat(context.Background(), "u", "yunhou-website", "", chatMessages(), nil, nil)
+		if got := ChatForbiddenReason(err); got != want {
+			t.Fatalf("reason=%q want %q (err=%v)", got, want, err)
+		}
+	}
+	check("subscription_required")
+	past := time.Now().Add(-time.Hour)
+	subs.subs["expired"] = &model.Subscription{UserID: "u", PlanID: "monthly", Status: "expired", ExpiresAt: &past}
+	check("subscription_expired")
+	seedChatActiveSub(subs, "u", "monthly")
+	subs.byUserID["u"].ExpiresAt = &past
+	check("subscription_expired")
+	seedChatActiveSub(subs, "u", "monthly")
+	check("entitlement_not_ready")
+	ks.account = &domain.BillingAccount{ID: "a", Status: "active"}
+	ks.ents = []domain.Entitlement{{SourceType: domain.SourcePAYG, ModelIDs: []string{"m"}}}
+	check("entitlement_not_ready")
+	ks.ents = []domain.Entitlement{{SourceType: domain.SourceSubscription, ModelIDs: []string{"other"}}}
+	check("model_not_allowed")
+	ks.ents[0].ModelIDs = []string{"m"}
+	plans.plans["monthly"].ChatModels = []string{"other"}
+	check("model_not_allowed")
 }

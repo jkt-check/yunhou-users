@@ -562,19 +562,30 @@ func (b *cancelOnCloseBody) Close() error {
 // callers can apply model-allowlist checks on top.
 func (s *ChatService) accessPlan(ctx context.Context, userID, appID string, now time.Time) (*model.Plan, error) {
 	sub, err := s.subRepo.FindActiveByUserID(ctx, userID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrChatNoAccess
-		}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("get subscription: %w", err)
 	}
-	if sub == nil || sub.PlanID == "free" {
+	if sub == nil || errors.Is(err, sql.ErrNoRows) {
+		// The expiry job removes elapsed memberships from the active index.
+		history, err := s.subRepo.ListByUserAndProduct(ctx, userID, model.ProductKayaMembership)
+		if err != nil {
+			return nil, fmt.Errorf("get membership history: %w", err)
+		}
+		if n := len(history); n > 0 {
+			last := &history[n-1]
+			if last.Status == "expired" && last.PlanID != "free" && isExpiredAt(last, now) {
+				return nil, ErrChatSubscriptionExpired
+			}
+		}
+		return nil, ErrChatNoAccess
+	}
+	if sub.PlanID == "free" {
 		return nil, ErrChatNoAccess
 	}
 	// NULL expires_at means "never expires" (pre-2026-07-27 rows); a
 	// non-nil past expiry is an expired subscription.
 	if isExpiredAt(sub, now) {
-		return nil, ErrChatNoAccess
+		return nil, ErrChatSubscriptionExpired
 	}
 
 	plan, err := s.planRepo.FindByID(ctx, sub.PlanID)

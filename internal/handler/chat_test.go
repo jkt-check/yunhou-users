@@ -1311,3 +1311,34 @@ func TestChatRedactEscapedAndSplitImage(t *testing.T) {
 		t.Fatal(w.Code, w.Body, audit)
 	}
 }
+
+func TestChatForbiddenReasons(t *testing.T) {
+	for _, tc := range []struct {
+		err     error
+		reason  string
+		message string
+	}{
+		{service.ErrChatNoAccess, "subscription_required", service.ErrChatNoAccess.Error()},
+		{service.ErrChatSubscriptionExpired, "subscription_expired", service.ErrChatNoAccess.Error()},
+		{service.ErrChatEntitlementNotReady, "entitlement_not_ready", service.ErrChatNoAccess.Error()},
+		{service.ErrChatModelNotAllowed, "model_not_allowed", service.ErrChatModelNotAllowed.Error()},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			mock := &mockChatStreamer{streamFn: streamFails(tc.err), allowedErr: tc.err}
+			r, _ := chatTestRouter(mock)
+			post := performChatRequest(r, `{"messages":[{"role":"user","content":"hi"}]}`)
+			get := httptest.NewRecorder()
+			chatModelsTestRouter(mock).ServeHTTP(get, httptest.NewRequest("GET", "/chat/models", nil))
+			for _, w := range []*httptest.ResponseRecorder{post, get} {
+				var resp map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+					t.Fatal(err)
+				}
+				data, exists := resp["data"]
+				if w.Code != 403 || resp["code"] != float64(403) || resp["reason"] != tc.reason || resp["message"] != tc.message || !exists || data != nil {
+					t.Errorf("unexpected response %d %s", w.Code, w.Body.String())
+				}
+			}
+		})
+	}
+}

@@ -11,7 +11,7 @@ import (
 const (
 	// BenefitGrantModeSubscription: paying this plan confers an explicit
 	// (subscription-sourced) model entitlement. Required on every
-	// purchasable coding-plan plan; rejected on kaya-membership plans.
+	// purchasable coding-plan plan and supported for gateway memberships.
 	BenefitGrantModeSubscription = "subscription"
 	// BenefitGrantModeGift: paying this plan additionally issues a gifted
 	// entitlement (bundle mapping, design §4.1: 捆绑商品通过明确的

@@ -218,7 +218,7 @@ func (h *ChatHandler) StreamChat(c *gin.Context) {
 			}
 		}
 		h.logAccess(started, userID, appID, routeModel(route, req.Model), req, "error", msg, "", rej)
-		writeChatError(c, status, msg, rej)
+		writeChatServiceError(c, status, msg, err, rej)
 		return
 	}
 	defer resp.Body.Close()
@@ -345,7 +345,7 @@ func (h *ChatHandler) GetModels(c *gin.Context) {
 	models, err := h.svc.AllowedModels(c.Request.Context(), userID, appID)
 	if err != nil {
 		status, msg := chatErrorMapping(err)
-		writeChatError(c, status, msg, nil)
+		writeChatServiceError(c, status, msg, err, nil)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"models": models}})
@@ -815,6 +815,14 @@ func validateChatTools(tools []json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+func writeChatServiceError(c *gin.Context, status int, message string, err error, rej *service.ChatUpstreamRejection) {
+	if status == http.StatusForbidden {
+		c.JSON(status, gin.H{"code": status, "data": nil, "message": message, "reason": service.ChatForbiddenReason(err)})
+		return
+	}
+	writeChatError(c, status, message, rej)
 }
 
 // writeChatError emits the standard {"code","data","message"} error shape.

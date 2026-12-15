@@ -655,3 +655,75 @@ func TestQuote_CodingPlanRequiresBenefitConfig(t *testing.T) {
 		t.Fatalf("kaya quote must stay unaffected: %v", err)
 	}
 }
+
+func TestKayaGatewayTrialPurchaseAndRenewal(t *testing.T) {
+	db := setupPaymentDB(t)
+	stack := newBenefitStack(t, db)
+	uid := seedUser(t, db)
+	ctx := context.Background()
+	stack.svc.SetKayaChatModel("kaya-default")
+	// A non-Kaya app's membership remains purchasable without chat mapping.
+	if _, err := stack.svc.CreateOrder(ctx, seedUser(t, db), "monthly", "stripe", nil); err != nil {
+		t.Fatalf("unrelated membership: %v", err)
+	}
+	db.MustExec(`UPDATE plans SET apps='{yunhou-website}' WHERE id IN ('trial','monthly')`)
+	blocked := func() {
+		t.Helper()
+		if _, err := stack.svc.CreateOrder(ctx, uid, "monthly", "stripe", nil); !errors.Is(err, ErrPlanNotPurchasable) {
+			t.Fatalf("missing default model should prevent sale: %v", err)
+		}
+	}
+	blocked()
+	policy := &inferencepostgres.PolicyVersion{Name: "kaya", Revision: 1, ModelIDs: []string{"kaya-default", "other"}, FiveHourLimit: microcredits(1000), WeeklyLimit: microcredits(2000), MonthlyLimit: microcredits(3000), Status: "published"}
+	if err := stack.store.InsertPolicyVersion(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	db.MustExec(`INSERT INTO plan_benefit_configs(plan_id,policy_version_id,model_ids,grant_mode)
+		VALUES ('trial',$1,'{kaya-default}','subscription'), ('monthly',$1,'{other}','subscription')`, policy.ID)
+	blocked()
+	db.MustExec(`UPDATE plan_benefit_configs SET model_ids='{kaya-default}' WHERE plan_id='monthly'`)
+	db.MustExec(`UPDATE plans SET chat_models='{other}' WHERE id='monthly'`)
+	blocked()
+	db.MustExec(`UPDATE plans SET chat_models=NULL WHERE id='monthly'`)
+	seedActiveSub(t, db, uid, "trial", time.Now().Add(7*24*time.Hour))
+	if err := stack.store.EnsureKayaTrial(ctx, uid); err != nil {
+		t.Fatal(err)
+	}
+	sub := activeSubFor(t, db, uid, model.ProductKayaMembership)
+	trial := entitlementForSub(t, stack.store, sub.ID)
+	// A lapsed grant already exists under the same source. An additive
+	// backfill would skip it. The paid snapshot must revive it in place.
+	db.MustExec(`UPDATE inference_entitlements SET status='expired',revision=revision+1 WHERE id=$1`, trial.ID)
+	for _, event := range []string{"purchase", "renewal"} {
+		order, err := stack.svc.CreateOrder(ctx, uid, "monthly", "stripe", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if order.SnapshotGrantMode() != model.BenefitGrantModeSubscription {
+			t.Fatal("missing direct grant snapshot")
+		}
+		if _, err := stack.svc.OnWebhook(ctx, codingWebhookEvent(order.ID, "evt-"+event, "txn-"+event, order.Amount)); err != nil {
+			t.Fatal(err)
+		}
+		stats, err := stack.worker.RunPass(ctx)
+		if err != nil || stats.Delivered != 1 {
+			t.Fatalf("worker %s: %+v %v", event, stats, err)
+		}
+		current := activeSubFor(t, db, uid, model.ProductKayaMembership)
+		ent := entitlementForSub(t, stack.store, current.ID)
+		if current.PlanID != "monthly" || current.ExpiresAt == nil || !current.ExpiresAt.After(*sub.ExpiresAt) ||
+			ent.ID != trial.ID || !ent.AnchorAt.Equal(trial.AnchorAt) || ent.Status != domain.EntitlementActive || ent.EffectiveTo == nil || !ent.EffectiveTo.Equal(*current.ExpiresAt) {
+			t.Fatalf("%s: sub=%+v grant=%+v", event, current, ent)
+		}
+		resolver := access.NewResolver(stack.store, nil)
+		p, err := resolver.ResolveUserSession(ctx, uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := resolver.KayaModelIDs(ctx, p)
+		if err != nil || len(ids) != 1 || ids[0] != "kaya-default" {
+			t.Fatalf("%s models %v: %v", event, ids, err)
+		}
+		sub = current
+	}
+}

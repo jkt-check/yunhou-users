@@ -496,6 +496,7 @@ func main() {
 		// T8：picker 的能力判定与**派发**共用同一个 routing 服务（同一份
 		// adapter 集合、同一套能力规则）—— 列表不得 advertise 一个派发会
 		// 拒绝的图片能力。
+		paymentSvc.SetKayaChatModel(cfg.KayaChatModel)
 		authSvc.SetTrialEntitlement(infStore.EnsureKayaTrial)
 		chatFacade := service.NewChatGatewayFacade(gatewaySvc, accessResolver, catalogSvc, catalogCache, cfg.KayaChatModel)
 		chatFacade.SetImageCapability(routingSvc)

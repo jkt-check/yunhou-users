@@ -6,7 +6,7 @@
 // 模型集合（与 /v1/models 同一判定：catalog.ListPublishedModels + 权益
 // AccessCheck）。input_modalities 供 picker 判定哪些模型允许发图；空值按
 // ["text","image"] 透出（缺省放行，与视觉门控同口径——显式 ["text"] 才是
-// 纯文本）。无计费账户 = 无有效订阅
+// 纯文本）。无计费账户 = 权益未就绪
 // → 403 ErrChatNoAccess 形状（N4a，对齐 legacy GetModels/writeChatError），
 // 不是 200 空列表。
 //
@@ -100,6 +100,13 @@ type kayaModelEntry struct {
 	CapabilityDescription string `json:"capability_description,omitempty"`
 }
 
+func kayaModelsForbidden(c *gin.Context, err error) {
+	c.JSON(http.StatusForbidden, gin.H{
+		"code": http.StatusForbidden, "data": nil, "message": service.ErrChatNoAccess.Error(),
+		"reason": service.ChatForbiddenReason(err),
+	})
+}
+
 // List handles GET /chat/models.
 func (h *KayaModelsHandler) List(c *gin.Context) {
 	userID := c.GetString(middleware.ContextUserID)
@@ -107,7 +114,7 @@ func (h *KayaModelsHandler) List(c *gin.Context) {
 	if h.Membership != nil {
 		plan, err := h.Membership.MembershipPlan(c.Request.Context(), userID, c.GetString(middleware.ContextAppID))
 		if errors.Is(err, service.ErrChatNoAccess) {
-			c.JSON(403, gin.H{"code": 403, "data": nil, "message": service.ErrChatNoAccess.Error()})
+			kayaModelsForbidden(c, err)
 			return
 		}
 		if err != nil {
@@ -132,11 +139,11 @@ func (h *KayaModelsHandler) List(c *gin.Context) {
 	}
 	p, err := h.Resolver.ResolveUserSession(c.Request.Context(), userID)
 	if err != nil {
-		// N4a（E6 决策，推翻原 200 空数组设计）：无计费账户 = 无有效订阅，
+		// N4a（E6 决策，推翻原 200 空数组设计）：无计费账户 = 权益未就绪，
 		// 对齐 legacy 403 ErrChatNoAccess —— picker 对 403 已有处理（隐藏
 		// 选择器），而 200 空数组会让 picker 静默消失且与服务故障无法区分。
 		if domain.CodeOf(err) == domain.CodeNotFound || domain.CodeOf(err) == domain.CodeInvalidKey {
-			c.JSON(http.StatusForbidden, gin.H{"code": 403, "data": nil, "message": "active subscription with access to this app is required"})
+			kayaModelsForbidden(c, service.ErrChatEntitlementNotReady)
 			return
 		}
 		log.Printf("chat/models: resolve user session: %v", err)
@@ -149,7 +156,7 @@ func (h *KayaModelsHandler) List(c *gin.Context) {
 		return
 	}
 	if len(allowed) == 0 {
-		c.JSON(403, gin.H{"code": 403, "data": nil, "message": service.ErrChatNoAccess.Error()})
+		kayaModelsForbidden(c, service.ErrChatEntitlementNotReady)
 		return
 	}
 	allowSet := make(map[string]bool, len(allowed))

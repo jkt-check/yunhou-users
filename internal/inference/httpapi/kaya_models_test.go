@@ -97,7 +97,7 @@ func TestKayaModels_ListBranches(t *testing.T) {
 	}
 
 	// 分支 1（N4a，推翻原 200 空数组设计）：无计费账户（从未购买/获赠）=
-	// 无有效订阅 → 403，envelope 与 legacy ErrChatNoAccess 逐字节一致——
+	// 权益未就绪 → 403，envelope 与 legacy ErrChatNoAccess 保留原字段并追加 reason——
 	// picker 对 403 已有处理（隐藏选择器），而 200 空数组会让 picker 静默
 	// 消失且与服务故障无法区分。
 	userID, _ := f.addUser(t)
@@ -108,9 +108,9 @@ func TestKayaModels_ListBranches(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("no-account picker = %d, want 403: %s", w.Code, w.Body.String())
 	}
-	const wantBody = `{"code":403,"data":null,"message":"active subscription with access to this app is required"}`
+	const wantBody = `{"code":403,"data":null,"message":"active subscription with access to this app is required","reason":"entitlement_not_ready"}`
 	if w.Body.String() != wantBody {
-		t.Errorf("no-account envelope = %s, want byte-exact legacy shape %s", w.Body.String(), wantBody)
+		t.Errorf("no-account envelope = %s, want extended envelope %s", w.Body.String(), wantBody)
 	}
 
 	// 分支 2：有 deepseek-chat 权益 → 恰一条，provider=deepseek，default=true。

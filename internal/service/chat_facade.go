@@ -127,10 +127,10 @@ func (f *ChatGatewayFacade) AllowedModels(ctx context.Context, userID, appID str
 	p, err := f.resolver.ResolveUserSession(ctx, userID)
 	if err != nil {
 		// N4a（推翻评审批次7 Minor-5 的空列表设计）：「无计费账户」哨兵 =
-		// 无有效订阅 → ErrChatNoAccess（403 对齐 legacy）；其余错误（瞬时
+		// 权益未就绪 → ErrChatEntitlementNotReady（403 对齐 legacy）；其余错误（瞬时
 		// DB 故障等）记录日志并透传——吞掉会把故障伪装成权限语义。
-		if domain.CodeOf(err) == domain.CodeNotFound {
-			return nil, ErrChatNoAccess
+		if domain.CodeOf(err) == domain.CodeNotFound || domain.CodeOf(err) == domain.CodeInvalidKey {
+			return nil, ErrChatEntitlementNotReady
 		}
 		log.Printf("chat facade: resolve user session for models (user=%s): %v", userID, err)
 		return nil, err
@@ -138,6 +138,9 @@ func (f *ChatGatewayFacade) AllowedModels(ctx context.Context, userID, appID str
 	allowed, err := f.resolver.KayaModelIDs(ctx, p)
 	if err != nil {
 		return nil, err
+	}
+	if len(allowed) == 0 {
+		return nil, ErrChatEntitlementNotReady
 	}
 	allowSet := make(map[string]bool, len(allowed))
 	for _, id := range allowed {
@@ -210,8 +213,8 @@ func (f *ChatGatewayFacade) streamChatModel(ctx context.Context, userID, appID, 
 	// DB 故障等）走 mapGatewayError 透传为 500 类，不得伪装成 403。
 	p, err := f.resolver.ResolveUserSession(ctx, userID)
 	if err != nil {
-		if domain.CodeOf(err) == domain.CodeNotFound {
-			return nil, ErrChatNoAccess // 无计费账户 = 无访问权限（403）
+		if domain.CodeOf(err) == domain.CodeNotFound || domain.CodeOf(err) == domain.CodeInvalidKey {
+			return nil, ErrChatEntitlementNotReady
 		}
 		return nil, mapGatewayError(err)
 	}
@@ -221,7 +224,7 @@ func (f *ChatGatewayFacade) streamChatModel(ctx context.Context, userID, appID, 
 			return nil, err
 		}
 		if len(allowed) == 0 {
-			return nil, ErrChatNoAccess
+			return nil, ErrChatEntitlementNotReady
 		}
 		if !slices.Contains(allowed, modelID) || (len(planModels) > 0 && !slices.Contains(planModels, modelID)) {
 			return nil, ErrChatModelNotAllowed
@@ -351,7 +354,7 @@ func mapGatewayError(err error) error {
 	case domain.CodeModelNotAllowed:
 		return ErrChatModelNotAllowed // 模型存在但无权益 → 403（对齐 legacy 文案）
 	case domain.CodeInvalidKey:
-		return ErrChatNoAccess
+		return ErrChatEntitlementNotReady
 	case domain.CodeRateLimited:
 		// 业务速率限制（账户/策略/Key 的 RPM、账户级 TPM）→ 本地限制 429。
 		lim := &ChatLimitError{Code: string(domain.CodeRateLimited)}

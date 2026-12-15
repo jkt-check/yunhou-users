@@ -211,6 +211,7 @@ func (r *Resolver) KayaModelIDs(ctx context.Context, p *domain.Principal) ([]str
 		return nil, err
 	}
 	var plan, gifts []string
+	hasExplicit := false
 	for _, e := range ents {
 		switch e.SourceType {
 		case domain.SourcePAYG:
@@ -218,10 +219,11 @@ func (r *Resolver) KayaModelIDs(ctx context.Context, p *domain.Principal) ([]str
 		case domain.SourceGrant:
 			gifts = append(gifts, e.ModelIDs...)
 		default:
+			hasExplicit = true
 			plan = append(plan, e.ModelIDs...)
 		}
 	}
-	if len(plan) > 0 {
+	if hasExplicit {
 		return plan, nil
 	}
 	return gifts, nil

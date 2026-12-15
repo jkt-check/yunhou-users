@@ -234,11 +234,11 @@ func TestKayaModels_InternalErrorIs500NotEmptyList(t *testing.T) {
 		t.Fatalf("suspended account = %d, want 403 + data:null envelope: %s", w.Code, w.Body.String())
 	}
 	// 无计费账户（NotFound）→ N4a：403，envelope 与 legacy ErrChatNoAccess
-	// 逐字节一致（推翻原 200 空列表设计；picker 对 403 隐藏选择器）。
+	// 保留原字段并追加 reason（推翻原 200 空列表设计；picker 对 403 隐藏选择器）。
 	w := call(domain.NewError(domain.CodeNotFound, "no billing account"))
 	if w.Code != http.StatusForbidden ||
-		w.Body.String() != `{"code":403,"data":null,"message":"active subscription with access to this app is required"}` {
-		t.Fatalf("no account = %d, want 403 legacy byte-exact envelope: %s", w.Code, w.Body.String())
+		w.Body.String() != `{"code":403,"data":null,"message":"active subscription with access to this app is required","reason":"entitlement_not_ready"}` {
+		t.Fatalf("no account = %d, want 403 extended envelope: %s", w.Code, w.Body.String())
 	}
 }
 

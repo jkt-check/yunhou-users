@@ -14,6 +14,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +38,7 @@ import (
 // ChatGatewayFacade serves the legacy /chat shape from the inference
 // gateway. It satisfies the chat handler's ChatStreamer interface.
 type ChatGatewayFacade struct {
+	Membership   *ChatService
 	gw           *gateway.Service
 	resolver     *access.Resolver
 	catalog      *catalog.Service
@@ -92,12 +95,16 @@ func (f *ChatGatewayFacade) imageCapability() routing.ImageCapabilityOracle {
 // handler's audit line carries the effective model (modelID == 客户端原值
 // when the client supplied one — that semantic is unchanged).
 func (f *ChatGatewayFacade) StreamChat(ctx context.Context, userID, appID, logicalModel string, messages []model.ChatMessage, tools []json.RawMessage, thinkingEnabled *bool) (*http.Response, *ChatRoute, error) {
-	modelID := logicalModel
+	return f.Chat(ctx, userID, appID, model.ChatRequest{Model: logicalModel, Messages: messages, Tools: tools, ThinkingEnabled: thinkingEnabled})
+}
+
+func (f *ChatGatewayFacade) Chat(ctx context.Context, userID, appID string, req model.ChatRequest) (*http.Response, *ChatRoute, error) {
+	modelID := req.Model
 	if modelID == "" {
 		modelID = f.defaultModel
 	}
 	route := &ChatRoute{LogicalModel: modelID, Provider: "inference", UpstreamModel: modelID}
-	resp, err := f.streamChatModel(ctx, userID, modelID, messages, tools, thinkingEnabled)
+	resp, err := f.streamChatModel(ctx, userID, appID, modelID, req)
 	if err != nil {
 		return nil, route, err
 	}
@@ -128,7 +135,7 @@ func (f *ChatGatewayFacade) AllowedModels(ctx context.Context, userID, appID str
 		log.Printf("chat facade: resolve user session for models (user=%s): %v", userID, err)
 		return nil, err
 	}
-	allowed, err := f.resolver.AuthorizedModelIDs(ctx, p, nil)
+	allowed, err := f.resolver.KayaModelIDs(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -162,13 +169,21 @@ func (f *ChatGatewayFacade) AllowedModels(ctx context.Context, userID, appID str
 			capability.SupportsImageInput(snap, m.ID))
 		out = append(out, ChatModelInfo{
 			ID: m.ID, DisplayName: m.DisplayName, Provider: provider,
-			Default: m.ID == f.defaultModel, InputModalities: mods,
+			Default: m.ID == f.defaultModel, InputModalities: mods, SupportsVision: slices.Contains(mods, "image"), SupportsReasoning: &m.SupportsReasoning, ContextWindow: m.ContextTokens, MaxOutputTokens: m.MaxOutputTokens,
 		})
 	}
 	return out, nil
 }
 
-func (f *ChatGatewayFacade) streamChatModel(ctx context.Context, userID, modelID string, messages []model.ChatMessage, tools []json.RawMessage, thinkingEnabled *bool) (*http.Response, error) {
+func (f *ChatGatewayFacade) streamChatModel(ctx context.Context, userID, appID, modelID string, req model.ChatRequest) (*http.Response, error) {
+	var planModels []string
+	if f.Membership != nil {
+		plan, err := f.Membership.MembershipPlan(ctx, userID, appID)
+		if err != nil {
+			return nil, err
+		}
+		planModels = plan.ChatModels
+	}
 	// N1/N2 就绪闸门：目录不可用（冷启动）或默认模型不在已发布目录 → 503，
 	// 进程不死、不回退 legacy。先于 ResolveUserSession，使「服务未就绪」
 	// 与「用户无权限」严格分层。走共享 SnapshotCache：冷启动携带
@@ -185,14 +200,9 @@ func (f *ChatGatewayFacade) streamChatModel(ctx context.Context, userID, modelID
 	// 视觉门控（对齐 legacy）：快照 input_modalities 显式声明且不含 image
 	// 的模型，带图请求在上游花钱之前 400；空 modalities 缺省放行
 	// （["text","image"]，domain.Model.AcceptsImages 统一口径）。
-	if model.MessagesHaveImages(messages) {
-		mm, ok := snap.Model(modelID)
-		if !ok {
-			return nil, ErrChatUnknownModel
-		}
-		if !mm.AcceptsImages() {
-			return nil, fmt.Errorf("%w: %s", ErrChatModelNoVision, modelID)
-		}
+	mm, ok := snap.Model(modelID)
+	if !ok || mm.Lifecycle == domain.LifecycleDraft || mm.Lifecycle == domain.LifecycleRetired {
+		return nil, ErrChatUnknownModel
 	}
 	// Kaya JWT → unified principal (kind=kaya_jwt). A user without a model
 	// billing account maps onto the legacy "no access" outcome (403),
@@ -205,19 +215,47 @@ func (f *ChatGatewayFacade) streamChatModel(ctx context.Context, userID, modelID
 		}
 		return nil, mapGatewayError(err)
 	}
+	if f.Membership != nil {
+		allowed, err := f.resolver.KayaModelIDs(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		if len(allowed) == 0 {
+			return nil, ErrChatNoAccess
+		}
+		if !slices.Contains(allowed, modelID) || (len(planModels) > 0 && !slices.Contains(planModels, modelID)) {
+			return nil, ErrChatModelNotAllowed
+		}
+	}
+	if model.MessagesHaveImages(req.Messages) {
+		if !mm.AcceptsImages() {
+			return nil, fmt.Errorf("%w: %s", ErrChatModelNoVision, modelID)
+		}
+	}
 	// modelID 已由 StreamChat 解析（空 → defaultModel）；这里不再重复解析，
 	// 否则审计行的 LogicalModel 与实际上游模型可能因两处规则漂移而分叉。
-	outcome, err := f.gw.ChatCompletions(ctx, p, nil, domain.ProtocolKayaChat, &providers.ChatRequest{
-		Model:           modelID,
-		Messages:        messages,
-		Stream:          true,
-		Tools:           tools,
-		ThinkingEnabled: thinkingEnabled,
-	})
+	r := providerChatRequest(req, modelID)
+	if r.ReasoningEffort != "" {
+		deps := snap.ActiveDeployments(modelID)
+		onlyAnthropic := len(deps) > 0
+		for _, d := range deps {
+			if d.Protocol != domain.ProtocolAnthropicMessage {
+				onlyAnthropic = false
+			}
+		}
+		if onlyAnthropic {
+			enabled := true
+			r.ThinkingEnabled = &enabled
+			r.ReasoningEffort = ""
+		}
+	}
+	outcome, err := f.gw.ChatCompletions(ctx, p, nil, domain.ProtocolKayaChat, r)
 	if err != nil {
 		return nil, mapGatewayError(err)
 	}
-
+	if !r.Stream {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(outcome.Payload))}, nil
+	}
 	body := &kayaFacadeBody{stream: outcome.Stream}
 	return &http.Response{
 		Status:     "200 OK",
@@ -299,7 +337,7 @@ func mapGatewayError(err error) error {
 	var de *providers.DispatchError
 	if errors.As(err, &de) && de.StatusCode != 0 {
 		if de.StatusCode == http.StatusTooManyRequests {
-			return ErrChatRateLimited
+			return &ChatRateError{RetryAfter: de.RetryAfter}
 		}
 		if de.StatusCode >= 400 && de.StatusCode < 500 {
 			return classifyUpstreamRejection(de.StatusCode, []byte(de.Body))

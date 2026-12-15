@@ -228,11 +228,10 @@ func TestKayaModels_InternalErrorIs500NotEmptyList(t *testing.T) {
 		!strings.Contains(w.Body.String(), `"data":null`) {
 		t.Fatalf("db failure = %d, want 500 + data:null envelope: %s", w.Code, w.Body.String())
 	}
-	// 账户停用（invalid_key）同样不得伪装成空列表；fail() 口径映射为 401
-	// （评审轮2 C-M2，此前手搓成 500）。
-	if w := call(domain.NewError(domain.CodeInvalidKey, "billing account is not active")); w.Code != http.StatusUnauthorized ||
-		!strings.Contains(w.Body.String(), `"code":401`) || !strings.Contains(w.Body.String(), `"data":null`) {
-		t.Fatalf("suspended account = %d, want 401 + data:null envelope: %s", w.Code, w.Body.String())
+	// JWT 已通过，停用计费账户是资格失效。401 会让 Kaya 无谓地刷新重放。
+	if w := call(domain.NewError(domain.CodeInvalidKey, "billing account is not active")); w.Code != http.StatusForbidden ||
+		!strings.Contains(w.Body.String(), `"code":403`) || !strings.Contains(w.Body.String(), `"data":null`) {
+		t.Fatalf("suspended account = %d, want 403 + data:null envelope: %s", w.Code, w.Body.String())
 	}
 	// 无计费账户（NotFound）→ N4a：403，envelope 与 legacy ErrChatNoAccess
 	// 逐字节一致（推翻原 200 空列表设计；picker 对 403 隐藏选择器）。

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/yunhou/users/internal/inference/accounting"
 	"github.com/yunhou/users/internal/inference/domain"
@@ -66,17 +67,46 @@ var passthroughKeys = []string{"temperature", "top_p", "stop", "presence_penalty
 // 丢字段; e.g. Anthropic's top_k has no chat-completions equivalent).
 func (a *OpenAIChat) BuildPayload(call *Call) ([]byte, error) {
 	r := call.Request
-	// Multimodal relay: a message with content parts is rendered as a map
-	// with the parts array (OpenAIWireContent); text-only messages keep the
-	// original struct so the payload stays byte-identical (model.go 注释:
-	// ContentParts json:"-", 逐字节不变契约).
-	msgs := make([]any, 0, len(r.Messages))
+	upstream := call.Deployment.UpstreamModel
+	kaya := call.ClientProtocol == domain.ProtocolKayaChat
+	id := strings.ToLower(upstream)
+	deepseek := kaya && (strings.Contains(id, "deepseek") || strings.Contains(strings.ToLower(call.Deployment.BaseURL), "deepseek.com"))
+	kimi := kaya && (strings.HasPrefix(id, "kimi-") || strings.HasPrefix(id, "moonshot-"))
+	openai := kaya && (strings.HasPrefix(id, "gpt-") || strings.HasPrefix(id, "o1") || strings.HasPrefix(id, "o3") || strings.HasPrefix(id, "o4"))
+	msgs := make([]any, 0, len(r.Messages)+1)
+	payload := map[string]any{"model": upstream, "stream": r.Stream}
+	if len(r.ResponseFormat) > 0 {
+		format, schema, err := responseFormat(r.ResponseFormat)
+		if err != nil {
+			return nil, err
+		}
+		if (deepseek || kimi) && format == "json_schema" {
+			// JSON mode needs an explicit JSON instruction. Keep the schema
+			// in the prompt so the downgrade preserves the requested shape.
+			payload["response_format"] = map[string]string{"type": "json_object"}
+			msgs = append(msgs, map[string]any{"role": "system", "content": schemaPrompt(schema)})
+		} else {
+			payload["response_format"] = r.ResponseFormat
+		}
+	}
 	for _, m := range r.Messages {
-		if m.ContentParts == nil {
+		if kaya && !openai && m.Role == "developer" {
+			m.Role = "system"
+		}
+		if kaya && !openai && !m.HasImages() && (m.Role == "system" || m.Role == "assistant" || deepseek) {
+			m.ContentParts = nil
+		}
+		if m.ContentParts == nil && !m.ContentNull {
 			msgs = append(msgs, m)
 			continue
 		}
 		w := map[string]any{"role": m.Role, "content": m.OpenAIWireContent()}
+		if m.Name != "" {
+			w["name"] = m.Name
+		}
+		if m.Refusal != nil {
+			w["refusal"] = m.Refusal
+		}
 		if len(m.ToolCalls) > 0 {
 			w["tool_calls"] = m.ToolCalls
 		}
@@ -88,17 +118,22 @@ func (a *OpenAIChat) BuildPayload(call *Call) ([]byte, error) {
 		}
 		msgs = append(msgs, w)
 	}
-	payload := map[string]any{
-		"model":      call.Deployment.UpstreamModel,
-		"messages":   msgs,
-		"stream":     r.Stream,
-		"max_tokens": call.OutputCap,
+	payload["messages"] = msgs
+	if call.OutputCap > 0 {
+		key := "max_tokens"
+		if openai || (r.UseCompletionTokens && !deepseek && !kimi) {
+			key = "max_completion_tokens"
+		}
+		payload[key] = call.OutputCap
 	}
 	if r.Stream {
-		// 显式请求流式 usage（设计 §7.1）。Providers that ignore it omit the
-		// chunk; metering then falls to the estimated/unknown path — never
-		// silently zero.
-		payload["stream_options"] = map[string]any{"include_usage": true}
+		opts := map[string]any{"include_usage": true}
+		for k, v := range r.StreamOptions {
+			if k != "include_usage" {
+				opts[k] = v
+			}
+		}
+		payload["stream_options"] = opts
 	}
 	if len(r.Tools) > 0 {
 		payload["tools"] = r.Tools
@@ -110,8 +145,16 @@ func (a *OpenAIChat) BuildPayload(call *Call) ([]byte, error) {
 	// 档位与开关的关系：档位是**更具体**的请求，档位在场时只发档位
 	// （两个方言的旋钮同时发给一个上游不是协议忠实）；开关单独在场时
 	// 仍发 thinking（DeepSeek 风格）。
-	if r.ReasoningEffort != "" {
+	if (deepseek || kimi) && r.ReasoningEffort != "" {
+		payload["thinking"] = map[string]string{"type": "enabled"}
+	} else if r.ReasoningEffort != "" {
 		payload["reasoning_effort"] = r.ReasoningEffort
+	} else if openai && r.ThinkingEnabled != nil {
+		effort := "none"
+		if *r.ThinkingEnabled {
+			effort = "medium"
+		}
+		payload["reasoning_effort"] = effort
 	} else if r.ThinkingEnabled != nil {
 		kind := "disabled"
 		if *r.ThinkingEnabled {
@@ -235,4 +278,31 @@ func rawUsageFromPayload(full []byte, usage *openAIUsage) json.RawMessage {
 		return json.RawMessage(`{"schema_version":1}`)
 	}
 	return raw
+}
+
+// responseFormat parses just the discriminator and schema for adapters
+// without native Structured Outputs. Native Chat preserves the entire object.
+func responseFormat(raw json.RawMessage) (string, json.RawMessage, error) {
+	var format struct {
+		Type       string `json:"type"`
+		JSONSchema struct {
+			Schema json.RawMessage `json:"schema"`
+		} `json:"json_schema"`
+	}
+	if err := json.Unmarshal(raw, &format); err == nil {
+		switch format.Type {
+		case "text", "json_object":
+			return format.Type, nil, nil
+		case "json_schema":
+			schema := format.JSONSchema.Schema
+			if len(schema) > 0 && schema[0] == '{' {
+				return format.Type, schema, nil
+			}
+		}
+	}
+	return "", nil, domain.NewError(domain.CodeInvalidInput, "invalid response_format")
+}
+
+func schemaPrompt(schema json.RawMessage) string {
+	return "Return only a JSON object matching the following JSON Schema, with no Markdown or explanation:\n" + string(schema)
 }

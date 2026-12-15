@@ -273,3 +273,36 @@ func TestReviseEntitlement_ClearEffectiveTo(t *testing.T) {
 		t.Fatalf("revived = status %s effective_to %v", got4.Status, got4.EffectiveTo)
 	}
 }
+
+func TestEnsureKayaTrial(t *testing.T) {
+	db, s := testDB(t)
+	f := seedFixture(t, s, false)
+	ctx := context.Background()
+	db.MustExec("INSERT INTO plans(id,name,price,interval_days,apps,trial_days) VALUES('trial','Trial',0,0,'{yundian}',7) ON CONFLICT DO NOTHING")
+	db.MustExec("INSERT INTO plan_benefit_configs(plan_id,policy_version_id,model_ids,grant_mode) VALUES('trial',$1,ARRAY[$2::text],'subscription')", f.policyID, f.modelID)
+	sub := uuid.NewString()
+	db.MustExec("INSERT INTO subscriptions(id,user_id,plan_id,status,started_at,expires_at,product_code) VALUES ($1,$2,'trial','active',now(),now()+interval '7 days','kaya-membership')", sub, f.userID)
+	check := func(status string) {
+		t.Helper()
+		var match bool
+		err := db.Get(&match, "SELECT count(*)=1 AND bool_and(e.status=$2 AND e.effective_to=s.expires_at AND e.effective_from=s.started_at AND e.billing_account_id=$3) FROM inference_entitlements e JOIN subscriptions s ON s.id::text=e.source_id WHERE e.source_id=$1", sub, status, f.accountID)
+		if err != nil || !match {
+			t.Fatalf("grant status %s: %v %v", status, match, err)
+		}
+	}
+	for range 2 {
+		if err := s.EnsureKayaTrial(ctx, f.userID); err != nil {
+			t.Fatal(err)
+		}
+		check("active")
+	}
+	db.MustExec("UPDATE inference_entitlements SET status='revoked' WHERE source_id=$1", sub)
+	if err := s.EnsureKayaTrial(ctx, f.userID); err != nil {
+		t.Fatal(err)
+	}
+	check("revoked")
+	db.MustExec("UPDATE subscriptions SET expires_at=now() WHERE id=$1", sub)
+	if err := s.EnsureKayaTrial(ctx, f.userID); err == nil {
+		t.Fatal("expired trial accepted")
+	}
+}

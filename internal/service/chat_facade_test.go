@@ -575,12 +575,7 @@ func facadeImageMessages() []model.ChatMessage {
 
 func TestChatFacade_StreamChat_ImageGate(t *testing.T) {
 	t.Parallel()
-	// resolver 永远命中「无计费账户」：门控放行的请求下一站拿到
-	// ErrChatNoAccess（403 语义）——用它作为「过了门控」的可观察证据，
-	// gw 传 nil：正常路径不触达 gateway。
-	resolver := access.NewResolver(&facadeKeyStore{
-		accountErr: domain.NewError(domain.CodeNotFound, "billing account not found"),
-	}, nil)
+	resolver := access.NewResolver(&facadeKeyStore{account: &domain.BillingAccount{ID: "acct", Status: "active"}}, nil)
 	snaps := stubSnapshotSource{snap: &catalog.Snapshot{Models: map[string]domain.Model{
 		"glm-4.6":    {ID: "glm-4.6", InputModalities: []string{"text"}},
 		"glm-4.6v":   {ID: "glm-4.6v", InputModalities: []string{"text", "image"}},
@@ -599,8 +594,8 @@ func TestChatFacade_StreamChat_ImageGate(t *testing.T) {
 		t.Errorf("route = %+v, want resolved LogicalModel glm-4.6", route)
 	}
 
-	// 缺省 input_modalities 一律放行（default-on）——过门控后推进到用户
-	// 解析，403 语义作为「未被门控拦截」的可观察证据。
+	// Without membership the access decision precedes the vision gate.
+	f.resolver = access.NewResolver(&facadeKeyStore{accountErr: domain.NewError(domain.CodeNotFound, "billing account not found")}, nil)
 	_, _, err = f.StreamChat(context.Background(), "u-1", "yunhou-website", "glm-legacy", img, nil, nil)
 	if errors.Is(err, ErrChatModelNoVision) {
 		t.Fatalf("err = %v, 缺省 modalities 不得被门控拦截（default-on）", err)

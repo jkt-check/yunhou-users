@@ -43,7 +43,7 @@ func TestChatFacade_RateRetryAfter(t *testing.T) {
 		t.Fatal(err)
 	}
 	unknown := chatPost(t, engine, login.AccessToken, body)
-	if unknown.Code != http.StatusTooManyRequests || unknown.Header().Get("Retry-After") != "" {
+	if unknown.Code != http.StatusTooManyRequests || unknown.Header().Get("Retry-After") != "1" {
 		t.Errorf("unknown recovery: status=%d retry=%q body=%s",
 			unknown.Code, unknown.Header().Get("Retry-After"), unknown.Body.String())
 	}

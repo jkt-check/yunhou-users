@@ -82,8 +82,8 @@ var (
 	// Chat proxy (POST /chat → LLM upstream, SSE).
 	ErrChatNotEnabled      = errors.New("chat is not enabled")
 	ErrChatNoAccess        = errors.New("active subscription with access to this app is required")
-	ErrChatUnknownModel    = errors.New("unknown chat model")
-	ErrChatModelNotAllowed = errors.New("chat model is not allowed for the current plan")
+	ErrChatUnknownModel    = errors.New("unknown model")
+	ErrChatModelNotAllowed = errors.New("model not allowed")
 	ErrChatRequestShape    = errors.New("chat request shape is not supported by the selected model")
 	ErrChatModelNoVision   = errors.New("the selected model does not support image input")
 	// ErrChatCapabilityUnsupported: T8 —— 请求要的能力（图片 / 显式推理档位）
@@ -202,3 +202,9 @@ type AdminVipRejection struct {
 
 func (e *AdminVipRejection) Error() string { return e.Reason }
 func (e *AdminVipRejection) Unwrap() error { return ErrAdminVipRejected }
+
+// ChatRateError carries the upstream's HTTP retry advice across both routers.
+type ChatRateError struct{ RetryAfter string }
+
+func (e *ChatRateError) Error() string { return ErrChatRateLimited.Error() }
+func (e *ChatRateError) Unwrap() error { return ErrChatRateLimited }

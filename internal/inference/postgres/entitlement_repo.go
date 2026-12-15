@@ -543,3 +543,48 @@ func (s *Store) ListEntitlementsForAmend(ctx context.Context, selectorKey, selec
 	}
 	return out, nil
 }
+
+// EnsureKayaTrial materializes only an active, time-limited trial. Use the
+// published trial mapping and the same source key as the subscription
+// backfill. A retired/revoked grant must never be revived on token refresh.
+func (s *Store) EnsureKayaTrial(ctx context.Context, userID string) error {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var e domain.Entitlement
+	var models pq.StringArray
+	err = tx.QueryRowxContext(ctx, `
+        SELECT s.id, s.started_at, s.expires_at, b.policy_version_id, b.model_ids
+        FROM subscriptions s JOIN plan_benefit_configs b ON b.plan_id=s.plan_id
+        WHERE s.user_id=$1 AND s.plan_id='trial' AND s.product_code='kaya-membership'
+        AND s.status='active' AND s.expires_at>now() AND b.grant_mode='subscription'
+        FOR SHARE OF s,b`, userID).Scan(&e.SourceID, &e.EffectiveFrom, &e.EffectiveTo, &e.PolicyVersionID, &models)
+	if err != nil {
+		return fmt.Errorf("read trial mapping: %w", err)
+	}
+	if len(models) == 0 {
+		return errors.New("empty trial model mapping")
+	}
+	_, err = s.getLatestEntitlementBySourceTx(ctx, tx, domain.SourceSubscription, e.SourceID)
+	if err == nil {
+		return nil
+	}
+	if domain.CodeOf(err) != domain.CodeNotFound {
+		return err
+	}
+	account, err := ensureBillingAccount(ctx, tx, userID)
+	if err != nil {
+		return err
+	}
+	e.BillingAccountID = account.ID
+	e.SourceType = domain.SourceSubscription
+	e.ModelIDs = models
+	e.Revision = 1
+	e.AnchorAt = e.EffectiveFrom
+	if _, err = s.insertEntitlementOrReadWinnerTx(ctx, tx, &e); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

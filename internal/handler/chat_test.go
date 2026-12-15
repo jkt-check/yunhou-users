@@ -42,8 +42,8 @@ type mockChatStreamer struct {
 	allowedErr    error
 }
 
-func (m *mockChatStreamer) StreamChat(ctx context.Context, userID, appID, logicalModel string, messages []model.ChatMessage, tools []json.RawMessage, thinkingEnabled *bool) (*http.Response, *service.ChatRoute, error) {
-	return m.streamFn(ctx, userID, appID, logicalModel, messages, tools, thinkingEnabled)
+func (m *mockChatStreamer) Chat(ctx context.Context, userID, appID string, r model.ChatRequest) (*http.Response, *service.ChatRoute, error) {
+	return m.streamFn(ctx, userID, appID, r.Model, r.Messages, r.Tools, r.ThinkingEnabled)
 }
 
 func (m *mockChatStreamer) RecordUsage(_ context.Context, userID, appID string, route *service.ChatRoute, status string, inputTokens, outputTokens int) {
@@ -157,7 +157,7 @@ func TestChatHandler_LocalRateRetryAfter(t *testing.T) {
 	for _, tc := range []struct {
 		seconds int
 		want    string
-	}{{17, "17"}, {0, ""}, {-1, ""}} {
+	}{{17, "17"}, {0, "1"}, {-1, "1"}} {
 		t.Run(fmt.Sprint(tc.seconds), func(t *testing.T) {
 			r, _ := chatTestRouter(&mockChatStreamer{streamFn: streamFails(fmt.Errorf("wrapped: %w",
 				&service.ChatLimitError{Code: "rate_limited", RetryAfterSeconds: tc.seconds}))})
@@ -182,7 +182,6 @@ func TestChatHandler_LocalRateRetryAfter(t *testing.T) {
 }
 
 func TestChatHandler_Validation(t *testing.T) {
-	longContent := strings.Repeat("a", model.ChatMaxMessageBytes+1)
 	cases := []struct {
 		name string
 		body string
@@ -190,9 +189,6 @@ func TestChatHandler_Validation(t *testing.T) {
 		{"empty messages", `{}`},
 		{"empty messages array", `{"messages":[]}`},
 		{"invalid role", `{"messages":[{"role":"robot","content":"hi"}]}`},
-		{"empty content", `{"messages":[{"role":"user","content":""}]}`},
-		{"content too long", `{"messages":[{"role":"user","content":"` + longContent + `"}]}`},
-		{"system content too long", `{"messages":[{"role":"system","content":"` + strings.Repeat("a", model.ChatMaxSystemBytes+1) + `"}]}`},
 		{"malformed json", `{"messages":`},
 	}
 	for _, tc := range cases {
@@ -239,22 +235,15 @@ func TestChatHandler_ModelTooLong(t *testing.T) {
 	}
 }
 
-// TestChatHandler_SystemMessageBudget verifies that a system message is
-// judged against the system budget (ChatMaxSystemBytes), not the general
-// per-message cap (ChatMaxMessageBytes). The per-message cap now exceeds
-// the system budget (4 MiB vs 32 KiB), so the system budget is the binding
-// constraint — a system message right at the budget must be accepted.
 func TestChatHandler_SystemMessageBudget(t *testing.T) {
-	// kaya's rendered system prompt is ~21-24 KB; build one right at the
-	// 32768-byte system budget.
-	bigSystem := strings.Repeat("a", model.ChatMaxSystemBytes)
+	bigSystem := strings.Repeat("a", 128<<10)
 	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
 	var got chatCall
 	r, _ := chatTestRouter(&mockChatStreamer{streamFn: streamReply(sse, &got)})
 	body := `{"messages":[{"role":"system","content":"` + bigSystem + `"},{"role":"user","content":"hi"}]}`
 	w := performChatRequest(r, body)
 	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (system budget allows content up to ChatMaxSystemBytes)", w.Code)
+		t.Fatalf("status = %d, want 200", w.Code)
 	}
 	if len(got.messages) != 2 || got.messages[0].Role != "system" {
 		t.Errorf("messages relayed = %+v, want [system ..., user hi]", got.messages)
@@ -272,17 +261,11 @@ func TestChatHandler_ToolsValidation(t *testing.T) {
 	}
 	tooMany.WriteString(`]}`)
 
-	bigTool := strings.Builder{}
-	bigTool.WriteString(`{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","description":"`)
-	bigTool.WriteString(strings.Repeat("a", model.ChatMaxToolsBytes+1))
-	bigTool.WriteString(`"}]}`)
-
 	cases := []struct {
 		name string
 		body string
 	}{
 		{"too many tools", tooMany.String()},
-		{"tools too large", bigTool.String()},
 		{"invalid tool element (non-object)", `{"messages":[{"role":"user","content":"hi"}],"tools":[null]}`},
 		{"invalid tool element (empty)", `{"messages":[{"role":"user","content":"hi"}],"tools":[""]}`},
 		{"invalid tool element (array)", `{"messages":[{"role":"user","content":"hi"}],"tools":[[]]}`},
@@ -885,7 +868,7 @@ func TestExtractChatOutput(t *testing.T) {
 	}{
 		{"standard stream", "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\ndata: [DONE]\n\n", "你好"},
 		{"empty delta skipped", "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\ndata: {\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n", ""},
-		{"non-standard fallback", "event: error\ndata: boom\n\n", "event: error\ndata: boom\n\n"},
+		{"non-standard event omitted", "event: error\ndata: boom\n\n", ""},
 		{"empty input", "", ""},
 	}
 	for _, tc := range cases {
@@ -1009,7 +992,7 @@ func TestChatHandler_UpstreamBrokeInjectsErrorEvent(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (stream had already started)", w.Code)
 	}
-	want := partial + "data: {\"error\":{\"message\":\"upstream stream interrupted\"}}\n\n"
+	want := partial + "\n\ndata: {\"error\":{\"message\":\"upstream stream interrupted\"}}\n\n"
 	if body := w.Body.String(); body != want {
 		t.Errorf("body = %q, want partial chunk + error event %q", body, want)
 	}
@@ -1018,12 +1001,8 @@ func TestChatHandler_UpstreamBrokeInjectsErrorEvent(t *testing.T) {
 func TestChatHandler_AccessLog_ErrorInputTruncated(t *testing.T) {
 	// Validation-failed requests carry unvalidated content — the audit line
 	// must cap it (per message) instead of mirroring the full payload.
-	// "滥" is 3 bytes: cap/3+1 runes = cap+3 bytes — over the per-message cap
-	// (validation must fire) but well under chatMaxBodyBytes (the body must
-	// pass MaxBytesReader, or binding fails before validation and the log
-	// entry carries no parsed input at all).
-	long := strings.Repeat("滥", model.ChatMaxMessageBytes/3+1) // fails the per-message validation
-	body := `{"messages":[{"role":"user","content":"` + long + `"}]}`
+	long := strings.Repeat("滥", chatInputLogCap)
+	body := `{"messages":[{"role":"invalid","content":"` + long + `"}]}`
 	r, logBuf := chatTestRouterWithLog(&mockChatStreamer{})
 	w := performChatRequest(r, body)
 	if w.Code != http.StatusBadRequest {
@@ -1265,5 +1244,70 @@ func TestChatHandler_LocalLimitEnvelope(t *testing.T) {
 				t.Errorf("message = %q, want no upstream wording for a local limit", msg)
 			}
 		})
+	}
+}
+
+func TestChatCodexLargeContext(t *testing.T) {
+	messages := []any{map[string]string{"role": "system", "content": strings.Repeat("p", 96<<10)}}
+	for range 32 {
+		messages = append(messages, map[string]string{"role": "user", "content": strings.Repeat("x", 320<<10)})
+	}
+	tools := make([]map[string]any, 32)
+	for i := range tools {
+		tools[i] = map[string]any{"type": "function", "function": map[string]string{"name": fmt.Sprintf("f%d", i), "description": strings.Repeat("a", 4096)}}
+	}
+	data, _ := json.Marshal(map[string]any{"messages": messages, "tools": tools, "stream": true})
+	var got chatCall
+	r, _ := chatTestRouter(&mockChatStreamer{streamFn: streamReply("data: [DONE]\n\n", &got)})
+	w := performChatRequest(r, string(data))
+	if w.Code != 200 || len(got.messages) != 33 || len(got.tools) != 32 || got.logicalModel != "" || w.Body.String() != "data: [DONE]\n\n" {
+		t.Fatalf("large context %d %s", w.Code, w.Body)
+	}
+}
+
+func TestChatImageRedactionAllFields(t *testing.T) {
+	uri := pngDataURI(t)
+	var got chatCall
+	r, logs := chatTestRouterWithLog(&mockChatStreamer{streamFn: streamReply("data: {\"choices\":[{\"delta\":{\"content\":\""+uri+"\"}}]}\n\ndata: [DONE]\n\n", &got)})
+	body := strings.ReplaceAll(`{"session_id":"IMG","messages":[{"role":"assistant","content":null,"name":"IMG","reasoning_content":"IMG","refusal":"IMG","tool_calls":[{"id":"1","type":"function","function":{"arguments":"IMG","name":"tool"}}]},{"role":"tool","tool_call_id":"1","content":[{"type":"image_url","image_url":{"url":"IMG"}}]}]}`, "IMG", uri)
+	w := performChatRequest(r, body)
+	if w.Code != 200 || !got.messages[1].HasImages() || !got.messages[0].ContentNull || !strings.Contains(w.Body.String(), uri) {
+		t.Fatalf("wire: %d %s", w.Code, w.Body)
+	}
+	if strings.Contains(logs.String(), "iVBOR") || !strings.Contains(logs.String(), "[image omitted]") {
+		t.Fatalf("audit: %s", logs)
+	}
+}
+
+func TestChatSSEMissingDone(t *testing.T) {
+	r, _ := chatTestRouter(&mockChatStreamer{streamFn: streamReply("data: {}\n\n", nil)})
+	w := performChatRequest(r, `{"messages":[{"role":"user","content":""}]}`)
+	if !strings.HasSuffix(w.Body.String(), chatUpstreamBrokeEvent) {
+		t.Fatalf("silent EOF: %s", w.Body)
+	}
+}
+
+func TestChatUsageOptOutStillMeters(t *testing.T) {
+	const sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hey\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2},\"choices\":[]}\n\ndata: [DONE]\n\n"
+	r, m := chatTestRouter(&mockChatStreamer{streamFn: streamReply(sse, nil)})
+	w := performChatRequest(r, `{"messages":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":false}}`)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "usage") || !strings.Contains(w.Body.String(), "hey") || !strings.Contains(w.Body.String(), "[DONE]") || len(m.usageEvents) != 1 || m.usageEvents[0].inputTokens != 7 {
+		t.Fatal(w.Code, w.Body, m.usageEvents)
+	}
+}
+func TestChatMissingCompletionUsage(t *testing.T) {
+	r, m := chatTestRouter(&mockChatStreamer{streamFn: streamReply(`{"id":"kept","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"hello"}}]}`, nil)})
+	w := performChatRequest(r, `{"stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"id":"kept"`) || !strings.Contains(w.Body.String(), `"estimated":true`) || len(m.usageEvents) != 1 || m.usageEvents[0].outputTokens != 2 {
+		t.Fatal(w.Code, w.Body, m.usageEvents)
+	}
+}
+
+func TestChatRedactEscapedAndSplitImage(t *testing.T) {
+	const upstream = "data: {\"choices\":[{\"delta\":{\"content\":\"data:im\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"age/png;base64,secret\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n"
+	r, audit := chatTestRouterWithLog(&mockChatStreamer{streamFn: streamReply(upstream, nil)})
+	w := performChatRequest(r, `{"messages":[{"role":"assistant","content":"data:image\\/png;base64,secret","tool_calls":[{"id":"i","type":"function","function":{"name":"f","arguments":"data:image\\/png;base64,secret"}}]}]}`)
+	if w.Code != 200 || w.Body.String() != upstream || strings.Contains(audit.String(), "secret") || !strings.Contains(audit.String(), "[image omitted]") {
+		t.Fatal(w.Code, w.Body, audit)
 	}
 }

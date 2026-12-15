@@ -260,3 +260,22 @@ func TestOpenAIDecodeNonStream_NoUsageIsNotZero(t *testing.T) {
 		t.Errorf("ContentBytes = %d, want %d", res.ContentBytes, len("visible answer"))
 	}
 }
+
+func TestKayaNativeSchemaAndNullableContent(t *testing.T) {
+	var msgs []model.ChatMessage
+	if err := json.Unmarshal([]byte(`[{"role":"developer","content":[{"type":"text","text":"instruction"}]},{"role":"assistant","content":null,"name":"agent","refusal":"declined","reasoning_content":"reason"}]`), &msgs); err != nil {
+		t.Fatal(err)
+	}
+	call := testCall("gpt-5", false, 512, msgs, nil, nil)
+	call.ClientProtocol = domain.ProtocolKayaChat
+	call.Request.ResponseFormat = json.RawMessage(`{"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":{"type":"object"}}}`)
+	body, err := NewOpenAIChat().BuildPayload(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"role":"developer"`, `"content":null`, `"refusal":"declined"`, `"name":"agent"`, `"reasoning_content":"reason"`, `"strict":true`, `"type":"json_schema"`, `"max_completion_tokens":512`} {
+		if !strings.Contains(string(body), key) {
+			t.Errorf("missing %s: %s", key, body)
+		}
+	}
+}

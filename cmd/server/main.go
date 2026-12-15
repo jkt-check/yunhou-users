@@ -490,9 +490,13 @@ func main() {
 	// /chat 迁移开关（默认关闭 = 旧 DeepSeek 直通）: 开启时 POST /chat 与
 	// GET /chat/models 由网关 facade 承接，JWT/错误 shape/审计 relay 不变。
 	if cfg.InferenceKayaChatGateway {
+		if cfg.InferenceRecoveryGrace < 17*time.Minute {
+			log.Fatal("INFERENCE_RECOVERY_GRACE must be at least 17m for 15m Kaya requests and settlement")
+		}
 		// T8：picker 的能力判定与**派发**共用同一个 routing 服务（同一份
 		// adapter 集合、同一套能力规则）—— 列表不得 advertise 一个派发会
 		// 拒绝的图片能力。
+		authSvc.SetTrialEntitlement(infStore.EnsureKayaTrial)
 		chatFacade := service.NewChatGatewayFacade(gatewaySvc, accessResolver, catalogSvc, catalogCache, cfg.KayaChatModel)
 		chatFacade.SetImageCapability(routingSvc)
 		accessOps.KayaChat = chatFacade
@@ -586,8 +590,8 @@ func main() {
 	// (webhook_sig.go), while admin decode paths (ShouldBindJSON /
 	// decodeAdminPlanRequest) rely on this middleware alone. /chat and the
 	// three /v1 inference routes are exempt: their effective bounds are the
-	// handler-level 8 MiB caps (chatMaxBodyBytes / v1ChatMaxBodyBytes) under
-	// nginx's 10m — without the exemption this outer reader would truncate
+	// handler-level caps (64 MiB for /chat, 8 MiB for /v1) behind
+	// nginx — without the exemption this outer reader would truncate
 	// their bodies at 1 MiB before the handler cap ever fired (R6 hotfix).
 	engine.Use(maxRequestBodyBytes(1<<20,
 		"/chat", "/v1/chat/completions", "/v1/messages", "/v1/responses"))
@@ -847,7 +851,7 @@ func (noChannelRefundAPI) Refund(_ context.Context, _, _, _ string, _ float64, _
 // above for why this exists even though nginx has client_max_body_size).
 //
 // Routes listed in skipPaths are exempt — used for /chat and the /v1
-// inference surfaces, whose handler-level 8 MiB caps are the effective
+// inference surfaces, whose handler-level caps are the effective
 // bound under nginx's 10m (same skip-list pattern as timeoutMiddleware).
 func maxRequestBodyBytes(n int64, skipPaths ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {

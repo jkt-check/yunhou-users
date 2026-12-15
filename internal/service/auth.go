@@ -52,7 +52,14 @@ type AuthService struct {
 	tokenSvc     *TokenService
 	// analytics is the M2 PostHog emitter (signup_completed /
 	// trial_started). Nil-safe: unwired services emit nothing.
-	analytics AnalyticsEmitter
+	analytics   AnalyticsEmitter
+	ensureTrial func(context.Context, string) error
+}
+
+// SetTrialEntitlement wires the subscription-to-model grant only when the
+// inference gateway is enabled. Login and refresh retry the idempotent grant.
+func (s *AuthService) SetTrialEntitlement(ensure func(context.Context, string) error) {
+	s.ensureTrial = ensure
 }
 
 // AnalyticsEmitter is the narrow consumption-point surface for analytics
@@ -120,7 +127,7 @@ func (s *AuthService) peekSubscription(ctx context.Context, userID string, now t
 // past relative to now. NULL expires_at means "never expires" — see
 // TestPeekSubscription's NULL branch for the lock-down.
 func isExpiredAt(sub *model.Subscription, now time.Time) bool {
-	return sub != nil && sub.ExpiresAt != nil && sub.ExpiresAt.Before(now)
+	return sub != nil && sub.ExpiresAt != nil && !sub.ExpiresAt.After(now)
 }
 
 type ProviderUserInfo struct {
@@ -150,9 +157,32 @@ type TestLoginRequest struct {
 	PlanID string `json:"-"`
 }
 
-// LoginResponse is the response returned by every successful login path
-// (the GitHub OAuth redirect flow's callback and the dev-only /test/login).
+// AccessState is shared by login and refresh and mirrored under subscription.
+type AccessState struct {
+	Plan                  string     `json:"plan"`
+	Status                string     `json:"status"`
+	HasAccess             bool       `json:"has_access"`
+	TrialExpiresAt        *time.Time `json:"trial_expires_at"`
+	SubscriptionExpiresAt *time.Time `json:"subscription_expires_at"`
+}
+
+func accessState(id string, allowed bool, expiry *time.Time, now time.Time) AccessState {
+	state := AccessState{Plan: id, HasAccess: allowed, Status: "inactive"}
+	if id == trialPlanID {
+		state.TrialExpiresAt = expiry
+	} else if id != "" && id != "free" {
+		state.SubscriptionExpiresAt = expiry
+	}
+	if allowed {
+		state.Status = "active"
+	} else if expiry != nil && !expiry.After(now) {
+		state.Status = "expired"
+	}
+	return state
+}
+
 type LoginResponse struct {
+	AccessState
 	AccessToken  string            `json:"access_token"`
 	RefreshToken string            `json:"refresh_token"`
 	User         UserInfo          `json:"user"`
@@ -167,11 +197,15 @@ type UserInfo struct {
 }
 
 type SubscriptionInfo struct {
-	PlanID         string     `json:"plan_id"`
-	PlanName       string     `json:"plan_name"`
-	HasAccess      bool       `json:"has_access"`
-	ExpiresAt      *time.Time `json:"expires_at"`
-	IsAcceptingNew bool       `json:"is_accepting_new"`
+	Plan                  string     `json:"plan"`
+	Status                string     `json:"status"`
+	TrialExpiresAt        *time.Time `json:"trial_expires_at"`
+	SubscriptionExpiresAt *time.Time `json:"subscription_expires_at"`
+	PlanID                string     `json:"plan_id"`
+	PlanName              string     `json:"plan_name"`
+	HasAccess             bool       `json:"has_access"`
+	ExpiresAt             *time.Time `json:"expires_at"`
+	IsAcceptingNew        bool       `json:"is_accepting_new"`
 	// Channel / AutoRenew mirror the subscription row (M1): paddle/paypal/
 	// wechat_pay, NULL (omitted) for non-channel subs; auto_renew is true
 	// only while the channel bills the buyer automatically. Purely additive.
@@ -673,7 +707,9 @@ func (s *AuthService) issueTokensForUserWithPlan(ctx context.Context, user *mode
 		respEmail = overrideEmail
 	}
 
+	state := accessState(surfacePlanID, hasAccess, expiresAt, now)
 	return &LoginResponse{
+		AccessState:  state,
 		AccessToken:  accessToken,
 		RefreshToken: refreshTokenRaw,
 		User: UserInfo{
@@ -683,6 +719,7 @@ func (s *AuthService) issueTokensForUserWithPlan(ctx context.Context, user *mode
 			AvatarURL: user.AvatarURL,
 		},
 		Subscription: &SubscriptionInfo{
+			Plan: state.Plan, Status: state.Status, TrialExpiresAt: state.TrialExpiresAt, SubscriptionExpiresAt: state.SubscriptionExpiresAt,
 			PlanID:         surfacePlanID,
 			PlanName:       surfacePlanName,
 			HasAccess:      hasAccess,
@@ -730,6 +767,21 @@ func (s *AuthService) resolvePlanForTokenIssuanceWithPlan(ctx context.Context, u
 	// scopeForTokenIssuance so the two decisions can't disagree.
 	// (expired is captured above by peekSubscription.)
 
+	// A scheduled status transition may have moved an expired membership
+	// out of the active index. Surface the last expiry without issuing scope.
+	if sub == nil && requestedPlan == nil {
+		history, historyErr := s.subRepo.ListByUserAndProduct(ctx, userID, model.ProductKayaMembership)
+		if historyErr != nil {
+			return nil, "", "", false, nil, nil, false, fmt.Errorf("membership history: %w", historyErr)
+		}
+		for i := len(history) - 1; i >= 0; i-- {
+			if history[i].Status == "expired" && isExpiredAt(&history[i], now) {
+				sub = &history[i]
+				expired = true
+				break
+			}
+		}
+	}
 	if sub == nil {
 		if requestedPlan == nil {
 			return nil, "", "", false, nil, nil, false, nil
@@ -759,7 +811,15 @@ func (s *AuthService) resolvePlanForTokenIssuanceWithPlan(ctx context.Context, u
 		return plan, plan.ID, plan.Name, false, sub.ExpiresAt, sub.Channel, sub.AutoRenew, nil
 	}
 
-	hasAccess = plan.IsActive && slices.Contains(plan.Apps, appID)
+	hasAccess = plan.ID != "free" && plan.IsActive && slices.Contains(plan.Apps, appID)
+	if hasAccess && sub.PlanID == trialPlanID && s.ensureTrial != nil {
+		if err := s.ensureTrial(ctx, userID); err != nil {
+			log.Printf("trial model grant: %v", err)
+			// Preserve login and retry the idempotent grant on refresh.
+			// A missing mapping must not advertise usable chat access.
+			return nil, plan.ID, plan.Name, false, sub.ExpiresAt, sub.Channel, sub.AutoRenew, nil
+		}
+	}
 	return plan, plan.ID, plan.Name, hasAccess, sub.ExpiresAt, sub.Channel, sub.AutoRenew, nil
 }
 
@@ -773,7 +833,7 @@ func (s *AuthService) resolvePlanForTokenIssuanceWithPlan(ctx context.Context, u
 // hasAccess=true / scope=[] (see the resolvePlanForTokenIssuanceWithPlan
 // comment for the full rationale).
 func scopeForTokenIssuance(chosenPlan *model.Plan, expiresAt *time.Time, now time.Time) []string {
-	if chosenPlan == nil || !chosenPlan.IsActive || (expiresAt != nil && expiresAt.Before(now)) {
+	if chosenPlan == nil || chosenPlan.ID == "free" || !chosenPlan.IsActive || (expiresAt != nil && !expiresAt.After(now)) {
 		return []string{}
 	}
 	return chosenPlan.Apps
@@ -1011,7 +1071,9 @@ func (s *AuthService) RefreshToken(ctx context.Context, refreshToken, appID stri
 
 	userEmail := HydrateUserEmail(ctx, user.Email, user.ID, s.identityRepo, "refresh token")
 
+	state := accessState(surfacePlanID, hasAccess, expiresAt, now)
 	return &LoginResponse{
+		AccessState:  state,
 		AccessToken:  accessToken,
 		RefreshToken: newRefreshTokenRaw,
 		User: UserInfo{
@@ -1021,6 +1083,7 @@ func (s *AuthService) RefreshToken(ctx context.Context, refreshToken, appID stri
 			AvatarURL: user.AvatarURL,
 		},
 		Subscription: &SubscriptionInfo{
+			Plan: state.Plan, Status: state.Status, TrialExpiresAt: state.TrialExpiresAt, SubscriptionExpiresAt: state.SubscriptionExpiresAt,
 			PlanID:         surfacePlanID,
 			PlanName:       surfacePlanName,
 			HasAccess:      hasAccess,

@@ -83,7 +83,14 @@ func newChatStubUpstream(t *testing.T) *chatStubUpstream {
 			_, _ = io.WriteString(w, payload)
 		}
 		switch {
+		case strings.Contains(s, "STUB_BALANCE"):
+			reject(402, `{"error":{"code":"insufficient_balance","message":"no credit"}}`)
+			return
+		case strings.Contains(s, `"stream":false`):
+			reject(200, `{"id":"chatcmpl-e2e","object":"chat.completion","model":"deepseek-v4-flash","created":123,"choices":[{"index":0,"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}`)
+			return
 		case strings.Contains(s, chatStubMarker429):
+			w.Header().Set("Retry-After", "23")
 			reject(http.StatusTooManyRequests, `{"error":{"message":"rate limit reached","code":"rate_limit_exceeded"}}`)
 			return
 		case strings.Contains(s, chatStubMarker500):
@@ -515,6 +522,7 @@ func microE2E(v int64) *domain.Microcredit {
 // entitlement over the facade's default model (kaya 赠送权益语义).
 func grantKayaModelEntitlement(t *testing.T, db *sqlx.DB, store *postgres.Store, userID, modelID string) {
 	t.Helper()
+	seedMembershipSub(t, db, userID)
 	ctx := context.Background()
 	acct, err := store.EnsureBillingAccount(ctx, userID)
 	if err != nil {
@@ -780,7 +788,7 @@ func TestChatFacade_ModelsPickerContract(t *testing.T) {
 }
 
 // N4b 契约用例：facade 模式下带未知 model 字段 → 400 + legacy envelope
-// "unknown chat model"（picker 回退默认语义），与无权益/无账户的 403 严格
+// "unknown model"（picker 回退默认语义），与无权益/无账户的 403 严格
 // 分层。用户需先持有权益（有 billing account），否则 resolver 分支先以
 // 403 拦截。
 func TestChatFacade_UnknownModelIs400(t *testing.T) {
@@ -800,7 +808,7 @@ func TestChatFacade_UnknownModelIs400(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
 	}
-	if env["code"] != float64(400) || env["message"] != "unknown chat model" {
+	if env["code"] != float64(400) || env["message"] != "unknown model" {
 		t.Errorf("envelope = %v, want the legacy 400 unknown-model shape/message", env)
 	}
 }
@@ -826,7 +834,7 @@ func TestChatFacade_StillRequiresJWT(t *testing.T) {
 // published catalog revision: facade 与 /chat/models 共享真实 SnapshotCache
 // （直连真实 store），两者都看到真实的冷启动哨兵形态。gateway 按生产形态
 // 接线但永不触达（就绪闸门在它之前短路）。
-func setupChatFacadeEmptyCatalogE2E(t *testing.T) *gin.Engine {
+func setupChatFacadeEmptyCatalogE2E(t *testing.T) (*gin.Engine, *sqlx.DB) {
 	t.Helper()
 	db, tokenSvc, authSvc := chatE2EBase(t)
 	store := postgres.NewStore(db)
@@ -853,12 +861,13 @@ func setupChatFacadeEmptyCatalogE2E(t *testing.T) *gin.Engine {
 	t.Cleanup(cancel)
 	chatRouterSetup(setupCtx, engine, db, tokenSvc, authSvc,
 		service.NewChatService(nil, repo.NewSubscriptionRepo(db), repo.NewPlanRepo(db), repo.NewLLMUsageRepo(db)), accessOps, nil)
-	return engine
+	return engine, db
 }
 
 func TestChatFacade_EmptyCatalogDegradesOnlyChatSurface(t *testing.T) {
-	engine := setupChatFacadeEmptyCatalogE2E(t)
+	engine, db := setupChatFacadeEmptyCatalogE2E(t)
 	login := loginAndGetTokens(t, engine, "chatemptycatalog", "yundian")
+	seedMembershipSub(t, db, login.User.ID)
 
 	// 进程存活：健康检查不受目录冷启动影响。
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
@@ -982,7 +991,7 @@ func setupChatContractLegacy(t *testing.T, up *chatStubUpstream) *chatContractEn
 		defaultDisplay: "deepseek-v4-flash",
 		wantMaxTokens:  "",
 		// legacy 的 /chat/models picker 保持既有五个字段（不改它的形状）。
-		modelsCapabilitySuffix: "",
+		modelsCapabilitySuffix: `,"supports_vision":false`,
 	}
 }
 
@@ -1003,7 +1012,7 @@ func setupChatContractFacade(t *testing.T, up *chatStubUpstream) *chatContractEn
 		// 与推理）、路由能力清单为空（= 全部能力），模型只声明 text → 图
 		// 片为 false。
 		modelsCapabilitySuffix: `,"supports_images":false,"supports_tools":true,"supports_thinking":true,` +
-			`"context_tokens":128000,"max_output_tokens":8192,` +
+			`"context_tokens":128000,"max_output_tokens":8192,"supports_vision":false,"supports_reasoning":true,"context_window":128000,` +
 			`"capability_description":"images: no; tools: yes; thinking: yes; context: 128000 tokens; max output: 8192 tokens"`,
 	}
 }
@@ -1257,7 +1266,7 @@ func caseChatContractErrorMatrix(t *testing.T, env *chatContractEnv) {
 			token:      "",
 			body:       map[string]any{"messages": []map[string]any{{"role": "user", "content": "hi"}}},
 			wantStatus: http.StatusUnauthorized,
-			wantBody:   `{"code":401,"error":"unauthorized","message":"missing or invalid authorization header"}`,
+			wantBody:   `{"code":401,"data":null,"error":"unauthorized","message":"missing or invalid authorization header"}`,
 		},
 		{
 			name:       "bad_token",
@@ -1265,7 +1274,7 @@ func caseChatContractErrorMatrix(t *testing.T, env *chatContractEnv) {
 			badToken:   true,
 			body:       map[string]any{"messages": []map[string]any{{"role": "user", "content": "hi"}}},
 			wantStatus: http.StatusUnauthorized,
-			wantBody:   `{"code":401,"error":"unauthorized","message":"invalid or expired token"}`,
+			wantBody:   `{"code":401,"data":null,"error":"unauthorized","message":"invalid or expired token"}`,
 		},
 		{
 			name:       "no_access",
@@ -1280,8 +1289,8 @@ func caseChatContractErrorMatrix(t *testing.T, env *chatContractEnv) {
 			token: "JWT", grant: true,
 			body:       map[string]any{"model": "no-such-model", "messages": []map[string]any{{"role": "user", "content": "hi"}}},
 			wantStatus: http.StatusBadRequest,
-			wantBody:   `{"code":400,"data":null,"message":"unknown chat model"}`,
-			wantErr:    "unknown chat model",
+			wantBody:   `{"code":400,"data":null,"message":"unknown model"}`,
+			wantErr:    "unknown model",
 		},
 		{
 			name:  "empty_messages",
@@ -1633,6 +1642,7 @@ func TestChatContract_DualBackend(t *testing.T) {
 // 429 仅来自上游限流——同一 client envelope，不同触发源，见报告差异清单).
 func grantTinyQuotaEntitlement(t *testing.T, db *sqlx.DB, store *postgres.Store, userID, modelID string) {
 	t.Helper()
+	seedMembershipSub(t, db, userID)
 	ctx := context.Background()
 	acct, err := store.EnsureBillingAccount(ctx, userID)
 	if err != nil {
@@ -1868,4 +1878,70 @@ func TestChatFacade_MultimodalVision(t *testing.T) {
 		}
 		assertUpstreamImageRelay(t, up, "deepseek-v4-undeclared")
 	})
+}
+
+func TestChatCodexContract(t *testing.T) {
+	for backend, setup := range map[string]func(*testing.T, *chatStubUpstream) *chatContractEnv{"legacy": setupChatContractLegacy, "gateway": setupChatContractFacade} {
+		t.Run(backend, func(t *testing.T) {
+			up := newChatStubUpstream(t)
+			env := setup(t, up)
+			login := loginAndGetTokens(t, env.engine, "codex-"+backend, "yundian")
+			env.grantAccess(t, login.User.ID)
+			post := func(body map[string]any) *httptest.ResponseRecorder {
+				return chatPost(t, env.engine, login.AccessToken, body)
+			}
+			messages := []any{map[string]any{"role": "developer", "content": []any{map[string]string{"type": "text", "text": "Return JSON"}}}, map[string]any{"role": "user", "content": "hi"}}
+			w := post(map[string]any{"messages": messages, "stream": true, "stream_options": map[string]any{"include_usage": true}})
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "data: [DONE]") {
+				t.Fatalf("SSE: %d %s", w.Code, w.Body)
+			}
+			<-up.lastBody
+			w = post(map[string]any{"model": env.defaultModelID, "session_id": "local-only", "messages": messages, "stream": false,
+				"response_format":       map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "memory", "schema": map[string]any{"type": "object", "properties": map[string]any{}}}},
+				"max_completion_tokens": 256, "temperature": 0, "seed": 0, "top_p": 0.5, "stop": []string{"end"}, "parallel_tool_calls": false, "reasoning_effort": "high", "tool_choice": "auto"})
+			if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" || !strings.Contains(w.Body.String(), `"object":"chat.completion"`) || !strings.Contains(w.Body.String(), `"message":`) || !strings.Contains(w.Body.String(), `"total_tokens":12`) {
+				t.Fatalf("completion: %d %s", w.Code, w.Body)
+			}
+			payload := string(<-up.lastBody)
+			for _, key := range []string{`"type":"json_object"`, "JSON Schema", `"content":"Return JSON"`, `"max_tokens":256`, `"temperature":0`, `"seed":0`, `"top_p":0.5`, `"parallel_tool_calls":false`, `"stop":["end"]`, `"tool_choice":"auto"`, `"thinking":{"type":"enabled"}`} {
+				if !strings.Contains(payload, key) {
+					t.Errorf("missing %s: %s", key, payload)
+				}
+			}
+			if strings.Contains(payload, "local-only") || strings.Contains(payload, "stream_options") || strings.Contains(payload, "developer") {
+				t.Errorf("request: %s", payload)
+			}
+			env.db.MustExec("UPDATE plans SET chat_models=ARRAY['another-model'] WHERE id='monthly'")
+			w = post(map[string]any{"model": env.defaultModelID, "messages": messages})
+			env.db.MustExec("UPDATE plans SET chat_models=NULL WHERE id='monthly'")
+			if w.Code != 403 || !strings.Contains(w.Body.String(), `"message":"model not allowed"`) {
+				t.Fatalf("denied model: %d %s", w.Code, w.Body)
+			}
+			for _, tc := range []struct {
+				marker string
+				status int
+				code   string
+			}{{"STUB_BALANCE", 502, "insufficient_balance"}, {chatStubMarker400, 502, "context_length_exceeded"}, {chatStubMarker429, 429, ""}} {
+				w = post(map[string]any{"messages": []any{map[string]string{"role": "user", "content": tc.marker}}})
+				if w.Code != tc.status || (tc.status == 502 && !strings.Contains(w.Body.String(), `"upstream_code":"`+tc.code+`"`)) || (tc.status == 429 && w.Header().Get("Retry-After") != "23") {
+					t.Fatalf("upstream: %d %s %v", w.Code, w.Body, w.Header())
+				}
+			}
+			for _, plan := range []string{"trial", "monthly"} {
+				if _, err := env.db.Exec(`UPDATE subscriptions SET plan_id=$1,expires_at=now()-interval '1 second' WHERE user_id=$2`, plan, login.User.ID); err != nil {
+					t.Fatal(err)
+				}
+				w = post(map[string]any{"messages": messages, "model": env.defaultModelID})
+				models := httptest.NewRecorder()
+				req := httptest.NewRequest("GET", "/chat/models", nil)
+				req.Header.Set("Authorization", "Bearer "+login.AccessToken)
+				env.engine.ServeHTTP(models, req)
+				for _, response := range []*httptest.ResponseRecorder{w, models, post(map[string]any{"model": "gone", "messages": messages})} {
+					if response.Code != 403 || !strings.Contains(response.Body.String(), "active subscription") {
+						t.Fatalf("%s: %d %s", plan, response.Code, response.Body)
+					}
+				}
+			}
+		})
+	}
 }

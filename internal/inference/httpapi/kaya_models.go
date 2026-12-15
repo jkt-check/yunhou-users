@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 
 	"github.com/gin-gonic/gin"
 
@@ -29,10 +30,12 @@ import (
 	"github.com/yunhou/users/internal/inference/gateway"
 	"github.com/yunhou/users/internal/inference/routing"
 	"github.com/yunhou/users/internal/middleware"
+	"github.com/yunhou/users/internal/service"
 )
 
 // KayaModelsHandler serves GET /chat/models for the Kaya model picker.
 type KayaModelsHandler struct {
+	Membership   *service.ChatService
 	Catalog      *catalog.Service
 	Resolver     *access.Resolver
 	Snapshots    gateway.SnapshotSource
@@ -88,14 +91,31 @@ type kayaModelEntry struct {
 	SupportsThinking bool `json:"supports_thinking"`
 	// ContextTokens / MaxOutputTokens 是目录条目上的硬上限（准入时强制
 	// 生效的上界），不是估计值。
-	ContextTokens   int `json:"context_tokens"`
-	MaxOutputTokens int `json:"max_output_tokens"`
+	ContextTokens     int  `json:"context_tokens"`
+	MaxOutputTokens   int  `json:"max_output_tokens"`
+	SupportsVision    bool `json:"supports_vision"`
+	SupportsReasoning bool `json:"supports_reasoning"`
+	ContextWindow     int  `json:"context_window"`
 	// CapabilityDescription 是一句话人话描述（给人看；机器读上面的字段）。
 	CapabilityDescription string `json:"capability_description,omitempty"`
 }
 
 // List handles GET /chat/models.
 func (h *KayaModelsHandler) List(c *gin.Context) {
+	userID := c.GetString(middleware.ContextUserID)
+	var planModels []string
+	if h.Membership != nil {
+		plan, err := h.Membership.MembershipPlan(c.Request.Context(), userID, c.GetString(middleware.ContextAppID))
+		if errors.Is(err, service.ErrChatNoAccess) {
+			c.JSON(403, gin.H{"code": 403, "data": nil, "message": service.ErrChatNoAccess.Error()})
+			return
+		}
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		planModels = plan.ChatModels
+	}
 	// N2 就绪闸门：目录冷启动无已验证快照 → 503 + Retry-After（服务未就绪），
 	// 先于 ResolveUserSession——与「已发布但无权限」（N4a 403）严格分层；
 	// 新库无 revision 时无账户用户也拿 503（验收 §7.2）。非哨兵错误走 fail()
@@ -110,32 +130,31 @@ func (h *KayaModelsHandler) List(c *gin.Context) {
 		fail(c, err)
 		return
 	}
-	userID := c.GetString(middleware.ContextUserID)
 	p, err := h.Resolver.ResolveUserSession(c.Request.Context(), userID)
 	if err != nil {
 		// N4a（E6 决策，推翻原 200 空数组设计）：无计费账户 = 无有效订阅，
 		// 对齐 legacy 403 ErrChatNoAccess —— picker 对 403 已有处理（隐藏
 		// 选择器），而 200 空数组会让 picker 静默消失且与服务故障无法区分。
-		if domain.CodeOf(err) == domain.CodeNotFound {
+		if domain.CodeOf(err) == domain.CodeNotFound || domain.CodeOf(err) == domain.CodeInvalidKey {
 			c.JSON(http.StatusForbidden, gin.H{"code": 403, "data": nil, "message": "active subscription with access to this app is required"})
 			return
 		}
-		// 其余错误（DB 故障、账户停用等）必须响亮报错（评审轮1 m5）：
-		// 渲染成成功空列表会把故障伪装成「用户无模型」。统一走包内 fail()
-		// 口径（评审轮2 C-M2）：CodeInvalidKey（账户停用）→ 401、其余→500，
-		// 响应带全局 envelope 的 "data":null 键，形状与 /admin、/user 面一致。
 		log.Printf("chat/models: resolve user session: %v", err)
 		fail(c, err)
 		return
 	}
-	allowed, err := h.Resolver.AuthorizedModelIDs(c.Request.Context(), p, nil)
+	allowed, err := h.Resolver.KayaModelIDs(c.Request.Context(), p)
 	if err != nil {
 		fail(c, err)
 		return
 	}
+	if len(allowed) == 0 {
+		c.JSON(403, gin.H{"code": 403, "data": nil, "message": service.ErrChatNoAccess.Error()})
+		return
+	}
 	allowSet := make(map[string]bool, len(allowed))
 	for _, id := range allowed {
-		allowSet[id] = true
+		allowSet[id] = len(planModels) == 0 || slices.Contains(planModels, id)
 	}
 	models, err := h.Catalog.ListPublishedModelsFromSnapshot(c.Request.Context(), snap,
 		func(_ context.Context, modelID string) (bool, error) { return allowSet[modelID], nil })
@@ -184,7 +203,7 @@ func (h *KayaModelsHandler) List(c *gin.Context) {
 			SupportsTools:    supportsTools,
 			SupportsThinking: supportsThinking,
 			ContextTokens:    m.ContextTokens,
-			MaxOutputTokens:  m.MaxOutputTokens,
+			MaxOutputTokens:  m.MaxOutputTokens, SupportsVision: supportsImages, SupportsReasoning: supportsThinking, ContextWindow: m.ContextTokens,
 			CapabilityDescription: capabilityDescription(supportsImages, supportsTools, supportsThinking,
 				m.ContextTokens, m.MaxOutputTokens),
 		})

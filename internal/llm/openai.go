@@ -95,6 +95,7 @@ type StreamUsage struct {
 type UsageTracker struct {
 	pending []byte // current unterminated line
 	usage   StreamUsage
+	done    bool
 }
 
 // usageTrackLineCap bounds the pending (unterminated) line. Usage chunks are
@@ -134,8 +135,14 @@ func (t *UsageTracker) Feed(p []byte) {
 // Usage returns the last usage object seen so far (zero value when none).
 func (t *UsageTracker) Usage() StreamUsage { return t.usage }
 
+func (t *UsageTracker) Terminal() bool { return t.done }
+
 func (t *UsageTracker) scanLine(line []byte) {
 	if !bytes.HasPrefix(line, []byte("data:")) {
+		return
+	}
+	if bytes.Equal(bytes.TrimSpace(line[len("data:"):]), []byte("[DONE]")) {
+		t.done = true
 		return
 	}
 	if !bytes.Contains(line, []byte(`"usage"`)) {

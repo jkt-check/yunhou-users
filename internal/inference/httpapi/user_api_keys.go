@@ -60,7 +60,7 @@ type AccessOps struct {
 
 	// KayaChat, when non-nil, replaces the legacy chat service for
 	// POST /chat (迁移开关 INFERENCE_KAYA_CHAT_GATEWAY 的接线点).
-	KayaChat service.ChatStreamer
+	KayaChat *service.ChatGatewayFacade
 	// KayaChatModels serves GET /chat/models (Kaya 模型选择契约); mounted
 	// only together with the facade.
 	KayaChatModels *KayaModelsHandler

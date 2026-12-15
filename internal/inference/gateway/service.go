@@ -402,6 +402,11 @@ func (s *Service) run(ctx context.Context, p *domain.Principal, key *domain.APIK
 	if err != nil {
 		return nil, err // CodeModelNotAllowed when nothing grants the model
 	}
+	// Kaya is subscription-only. Neither PAYG nor a wallet overage may
+	// fund a chat, even when the same account opts into both on /v1.
+	if clientProto == domain.ProtocolKayaChat && ent.SourceType == domain.SourcePAYG {
+		return nil, domain.NewError(domain.CodeModelNotAllowed, "model not covered by membership")
+	}
 	// 4. Pin the immutable policy revision; the charge source is selected
 	// AT ENTRY and never switched mid-request (控制者裁决 5: 首版不在请求
 	// 中途隐式切换套餐/余额).
@@ -468,7 +473,7 @@ func (s *Service) run(ctx context.Context, p *domain.Principal, key *domain.APIK
 			// 套餐耗尽且策略允许套餐外 + 客户已显式开启钱包消费 → 本次请求
 			// 固定走钱包（裁决 4/5）；钱包门控失败时按原 quota_exceeded 答复
 			// （未开启超额时不动余额，也不静默切换）。
-			if policy.Overage != quota.OverageAllowOverage || domain.CodeOf(err) != domain.CodeQuotaExceeded {
+			if clientProto == domain.ProtocolKayaChat || policy.Overage != quota.OverageAllowOverage || domain.CodeOf(err) != domain.CodeQuotaExceeded {
 				return nil, err
 			}
 			wadm, wprice, werr := s.admitWallet(ctx, newRequest(), *ent, policy, m, req, now)
@@ -950,6 +955,11 @@ func (s *Service) attempt(ctx context.Context, requestID string, attemptNo int, 
 	timeout := cand.Deployment.RequestTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
+	}
+	// Kaya has a 15-minute request budget even on older published
+	// deployments. The server validates recovery grace before enabling it.
+	if clientProto == domain.ProtocolKayaChat {
+		timeout = 15 * time.Minute
 	}
 	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 	// The keeper renews EVERY lease while the dispatch is in flight (评审轮1
@@ -1603,7 +1613,10 @@ func EstimateInputTokens(req *providers.ChatRequest) int64 {
 	var b int64
 	var images int64
 	for _, m := range req.Messages {
-		b += int64(len(m.Content)) + 8
+		b += int64(len(m.Content)+len(m.Name)+len(m.ReasoningContent)) + 8
+		if m.Refusal != nil {
+			b += int64(len(*m.Refusal))
+		}
 		for _, p := range m.ContentParts {
 			if p.Type == "image_url" {
 				images++
@@ -1619,6 +1632,7 @@ func EstimateInputTokens(req *providers.ChatRequest) int64 {
 	if len(req.ToolChoice) > 0 {
 		b += int64(len(req.ToolChoice))
 	}
+	b += int64(len(req.ResponseFormat))
 	return b/2 + 16 + images*imageInputTokenEstimate
 }
 

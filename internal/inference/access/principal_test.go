@@ -180,3 +180,21 @@ func TestAuthorizedModelIDs_UnionAndNarrowing(t *testing.T) {
 		t.Errorf("narrowed = %v, want [a]", got)
 	}
 }
+
+func TestKayaModelIDsExcludeWallet(t *testing.T) {
+	fs := newFakeStore()
+	p := &domain.Principal{BillingAccountID: "acct"}
+	r := NewResolver(fs, nil)
+	add := func(source domain.EntitlementSource, model string) {
+		fs.ents = append(fs.ents, domain.Entitlement{BillingAccountID: "acct", Status: domain.EntitlementActive, SourceType: source, ModelIDs: []string{model}})
+	}
+	add(domain.SourcePAYG, "wallet-only")
+	if ids, err := r.KayaModelIDs(context.Background(), p); err != nil || len(ids) != 0 {
+		t.Fatal(ids, err)
+	}
+	add(domain.SourceGrant, "bundle")
+	add(domain.SourceSubscription, "included")
+	if ids, err := r.KayaModelIDs(context.Background(), p); err != nil || len(ids) != 1 || ids[0] != "included" {
+		t.Fatal(ids, err)
+	}
+}

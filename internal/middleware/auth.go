@@ -20,22 +20,14 @@ func JWTAuth(tokenSvc *service.TokenService) gin.HandlerFunc {
 		if auth == "" || !strings.HasPrefix(auth, "Bearer ") {
 			// error 符号名对齐 usage-stats.md §8（unauthorized）；附加字段，
 			// 不改变既有 code/message 形状。
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"code":    401,
-				"error":   "unauthorized",
-				"message": "missing or invalid authorization header",
-			})
+			jwtUnauthorized(c, "missing or invalid authorization header")
 			return
 		}
 
 		tokenStr := strings.TrimPrefix(auth, "Bearer ")
 		claims, err := tokenSvc.VerifyAccessToken(tokenStr)
 		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"code":    401,
-				"error":   "unauthorized",
-				"message": "invalid or expired token",
-			})
+			jwtUnauthorized(c, "invalid or expired token")
 			return
 		}
 
@@ -44,4 +36,12 @@ func JWTAuth(tokenSvc *service.TokenService) gin.HandlerFunc {
 		c.Set(ContextScope, claims.Scope)
 		c.Next()
 	}
+}
+
+func jwtUnauthorized(c *gin.Context, message string) {
+	body := gin.H{"code": 401, "error": "unauthorized", "message": message}
+	if c.FullPath() == "/chat" || c.FullPath() == "/chat/models" {
+		body["data"] = nil
+	}
+	c.AbortWithStatusJSON(http.StatusUnauthorized, body)
 }

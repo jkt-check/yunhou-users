@@ -49,7 +49,10 @@ type ChatRequest struct {
 	// Tools are opaque OpenAI tool schemas, relayed verbatim.
 	Tools []json.RawMessage
 	// ToolChoice is relayed verbatim when present.
-	ToolChoice json.RawMessage
+	ToolChoice          json.RawMessage
+	ResponseFormat      json.RawMessage
+	StreamOptions       map[string]json.RawMessage
+	UseCompletionTokens bool
 	// ThinkingEnabled toggles reasoning mode (OpenAI thinking / Anthropic
 	// extended thinking). Nil preserves the upstream default; false must
 	// explicitly disable it. Enabling requires SupportsReasoning.
@@ -175,6 +178,7 @@ func AdapterForProtocol(p domain.Protocol) (Adapter, bool) {
 // definitely-not-executed (DNS/connect-refused) and unknown-execution
 // (timeout/reset after the request may have left the box).
 type DispatchError struct {
+	RetryAfter string
 	StatusCode int
 	// Body is the capped upstream error payload (diagnostics only, never
 	// relayed verbatim to clients).
@@ -195,7 +199,7 @@ type DispatchError struct {
 
 func (e *DispatchError) Error() string {
 	if e.StatusCode != 0 {
-		return fmt.Sprintf("upstream status %d: %s", e.StatusCode, e.Body)
+		return fmt.Sprintf("upstream status %d", e.StatusCode)
 	}
 	return fmt.Sprintf("upstream transport: %v", e.Err)
 }
@@ -321,7 +325,7 @@ func NewHTTPClient(egress EgressChecker) *http.Client {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-		ResponseHeaderTimeout: 120 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Minute,
 	}}
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
@@ -411,7 +415,7 @@ func Dispatch(ctx context.Context, client *http.Client, a Adapter, call *Call) (
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrorBodyCap))
-		return nil, &DispatchError{StatusCode: resp.StatusCode, Body: string(body)}
+		return nil, &DispatchError{StatusCode: resp.StatusCode, Body: string(body), RetryAfter: resp.Header.Get("Retry-After")}
 	}
 
 	d := &DispatchResult{UpstreamRequestID: upstreamRequestID(resp)}

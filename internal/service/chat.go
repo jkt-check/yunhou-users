@@ -18,6 +18,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yunhou/users/internal/inference/domain"
+	"github.com/yunhou/users/internal/inference/gateway"
+	"github.com/yunhou/users/internal/inference/providers"
 	"github.com/yunhou/users/internal/llm"
 	"github.com/yunhou/users/internal/model"
 	"github.com/yunhou/users/internal/repo"
@@ -51,13 +54,7 @@ const chatUpstreamErrorBodyCap = 8 << 10
 // (upstream text can echo request content).
 const chatUpstreamMessageCap = 300
 
-// defaultChatMaxOutputTokens 是输出 token 硬上限默认值（评审安全补丁：无
-// max_tokens 上限时恶意订阅者可开超长生成流造成不受控上游成本，参照
-// inference 网关设计 §7.2「不允许无限输出」）。客户端请求（model.ChatRequest）
-// 不携带 max_tokens，故该上限直接写入上游 payload，不存在客户端值封顶问题。
-// 仅作用于 Anthropic 协议路径（协议必传 max_tokens）；OpenAI 协议路径按
-// DualBackend 契约不携带该字段（见 catalog.go：MaxTokens 仅发 Anthropic
-// provider），其滥用面由并发流上限与上游超时收敛。
+// Anthropic requires a bounded output even when the client omits it.
 const defaultChatMaxOutputTokens = 8192
 
 // defaultChatMaxStreamsPerUser 是单用户并发流式请求上限默认值（评审安全
@@ -82,11 +79,15 @@ type ChatRoute struct {
 // catalog values are normalized to ["text","image"]（缺省放行，与视觉门控
 // 同口径——显式 ["text"] 才是纯文本）。
 type ChatModelInfo struct {
-	ID              string   `json:"id"`
-	DisplayName     string   `json:"display_name"`
-	Provider        string   `json:"provider"`
-	Default         bool     `json:"default"`
-	InputModalities []string `json:"input_modalities"`
+	ID                string   `json:"id"`
+	DisplayName       string   `json:"display_name"`
+	Provider          string   `json:"provider"`
+	Default           bool     `json:"default"`
+	InputModalities   []string `json:"input_modalities"`
+	SupportsVision    bool     `json:"supports_vision"`
+	SupportsReasoning *bool    `json:"supports_reasoning,omitempty"`
+	ContextWindow     int      `json:"context_window,omitempty"`
+	MaxOutputTokens   int      `json:"max_output_tokens,omitempty"`
 }
 
 // ChatStreamer is the /chat service surface: the multi-model ChatService
@@ -94,12 +95,12 @@ type ChatModelInfo struct {
 // satisfy it. Exported so the inference httpapi can wire the facade
 // without importing the handler.
 type ChatStreamer interface {
-	// StreamChat opens the upstream stream. On error it still returns the
+	// Chat opens the selected upstream response. On error it still returns the
 	// resolved route when model resolution succeeded (resp == nil), so the
 	// handler's audit line can attribute the failure to the effective
 	// model; a nil route means resolution never happened (unknown model)
 	// and the handler falls back to the raw client value.
-	StreamChat(ctx context.Context, userID, appID, logicalModel string, messages []model.ChatMessage, tools []json.RawMessage, thinkingEnabled *bool) (*http.Response, *ChatRoute, error)
+	Chat(ctx context.Context, userID, appID string, req model.ChatRequest) (*http.Response, *ChatRoute, error)
 	// RecordUsage meters one completed upstream call; it never fails the
 	// request. The facade's implementation is a no-op (the inference
 	// gateway settles metered usage internally — double-writing
@@ -161,7 +162,7 @@ func NewChatService(catalog *llm.Catalog, subRepo repo.SubscriptionRepo, planRep
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-			ResponseHeaderTimeout: 60 * time.Second,
+			ResponseHeaderTimeout: chatUpstreamTimeout,
 		}},
 		slots: map[string]int{},
 	}
@@ -295,6 +296,12 @@ func (e *ChatConcurrencyLimitError) Unwrap() []error {
 // subscription whose plan is active, whose apps include appID, and whose
 // chat_models (when non-NULL) include the resolved model.
 func (s *ChatService) StreamChat(ctx context.Context, userID, appID, logicalModel string, messages []model.ChatMessage, tools []json.RawMessage, thinkingEnabled *bool) (*http.Response, *ChatRoute, error) {
+	return s.Chat(ctx, userID, appID, model.ChatRequest{Model: logicalModel, Messages: messages, Tools: tools, ThinkingEnabled: thinkingEnabled})
+}
+
+// Chat handles both Chat Completions response modes.
+func (s *ChatService) Chat(ctx context.Context, userID, appID string, req model.ChatRequest) (*http.Response, *ChatRoute, error) {
+	logicalModel, messages := req.Model, req.Messages
 	if s.catalog == nil {
 		return nil, nil, ErrChatNotEnabled
 	}
@@ -312,7 +319,10 @@ func (s *ChatService) StreamChat(ctx context.Context, userID, appID, logicalMode
 	}()
 	resolvedID, m, ok := s.catalog.Resolve(logicalModel)
 	if !ok {
-		return nil, nil, fmt.Errorf("%w: %s", ErrChatUnknownModel, logicalModel)
+		if _, err := s.MembershipPlan(ctx, userID, appID); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, ErrChatUnknownModel
 	}
 	provider := s.catalog.Providers[m.Provider]
 	route := &ChatRoute{
@@ -340,38 +350,30 @@ func (s *ChatService) StreamChat(ctx context.Context, userID, appID, logicalMode
 		return nil, route, fmt.Errorf("%w: %s", ErrChatModelNoVision, resolvedID)
 	}
 
-	var body []byte
-	var err error
-	// 评审安全补丁（无 max_tokens 上限）：客户端请求不携带 max_tokens
-	// （model.ChatRequest 无此字段）。Anthropic 协议必传 max_tokens，故该
-	// 路径写入硬上限；OpenAI 协议路径按 DualBackend 契约（e2e
-	// chat_gateway_test 钉死：legacy upstream payload 不得携带
-	// max_tokens）与 catalog 设计（MaxTokens 仅发 Anthropic provider）
-	// 不注入该字段，滥用面由并发流上限 + 上游超时 + 计量收费收敛。
-	outCap := s.outputTokenCap()
-	switch provider.Protocol {
-	case llm.ProtocolAnthropic:
-		// Anthropic API 要求必传 max_tokens：目录里的 operator 配置值
-		// （m.MaxTokens）被 honored，但以硬上限封顶；缺省或超上限一律用
-		// 硬上限。
-		maxTok := m.MaxTokens
-		if maxTok <= 0 || maxTok > outCap {
-			maxTok = outCap
+	r := providerChatRequest(req, resolvedID)
+	call := &providers.Call{Request: r, ClientProtocol: domain.ProtocolKayaChat, Deployment: &domain.Deployment{UpstreamModel: m.UpstreamModel, BaseURL: provider.BaseURL}}
+	var adapter providers.Adapter = providers.NewOpenAIChat()
+	if r.MaxTokens != nil {
+		call.OutputCap = *r.MaxTokens
+	}
+	if provider.Protocol == llm.ProtocolAnthropic {
+		adapter = providers.NewAnthropicMessages()
+		limit := s.outputTokenCap()
+		if m.MaxTokens > 0 {
+			limit = min(limit, m.MaxTokens)
 		}
-		body, err = llm.BuildAnthropicPayload(m.UpstreamModel, maxTok, outCap, messages, tools, thinkingEnabled)
-		if err != nil {
-			// Anthropic translation only fails on un-encodable client input:
-			// the shape guards (history legal per chat validation, forbidden
-			// by Anthropic protocol), an unsupported role, or an undecodable
-			// tool — the final marshal cannot fail. All of it is a client
-			// shape problem, not a server fault: mark it for a 400 mapping.
-			return nil, route, fmt.Errorf("encode chat request: %w: %v", ErrChatRequestShape, err)
+		if call.OutputCap <= 0 || call.OutputCap > int64(limit) {
+			call.OutputCap = int64(limit)
 		}
-	default:
-		body, err = llm.BuildOpenAIPayload(m.UpstreamModel, messages, tools, thinkingEnabled)
-		if err != nil {
-			return nil, route, fmt.Errorf("encode chat request: %w", err)
+		if r.ReasoningEffort != "" {
+			enabled := true
+			r.ThinkingEnabled = &enabled
+			r.ReasoningEffort = ""
 		}
+	}
+	body, err := adapter.BuildPayload(call)
+	if err != nil {
+		return nil, route, ErrChatRequestShape
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, chatUpstreamTimeout)
@@ -400,7 +402,18 @@ func (s *ChatService) StreamChat(ctx context.Context, userID, appID, logicalMode
 		}
 		if resp.StatusCode == http.StatusOK {
 			if provider.Protocol == llm.ProtocolAnthropic {
-				resp.Body = llm.TranslateAnthropicStream(resp.Body)
+				if r.Stream {
+					resp.Body = llm.TranslateAnthropicStream(resp.Body)
+				} else {
+					data, readErr := ReadCompletion(resp.Body)
+					resp.Body.Close()
+					result, decodeErr := adapter.DecodeNonStream(data)
+					if readErr != nil || decodeErr != nil || result == nil {
+						cancel()
+						return nil, route, ErrChatUpstreamError
+					}
+					resp.Body = io.NopCloser(bytes.NewReader(result.Payload))
+				}
 			}
 			// 名额随 body 生命周期释放：cancelOnCloseBody 在 Close 时同时
 			// cancel ctx 并释放 slot（与现有包装模式一致）；watcher 兜底
@@ -429,7 +442,7 @@ func (s *ChatService) StreamChat(ctx context.Context, userID, appID, logicalMode
 		}
 		cancel()
 		if resp.StatusCode == http.StatusTooManyRequests {
-			return nil, route, fmt.Errorf("%w (status %d): %s", ErrChatRateLimited, resp.StatusCode, errBody)
+			return nil, route, &ChatRateError{RetryAfter: resp.Header.Get("Retry-After")}
 		}
 		// Upstream 4xx (other than 429) rejects the request itself — a
 		// permanent error that retrying the same bytes will never fix. The
@@ -439,7 +452,7 @@ func (s *ChatService) StreamChat(ctx context.Context, userID, appID, logicalMode
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			return nil, route, classifyUpstreamRejection(resp.StatusCode, errBody)
 		}
-		return nil, route, fmt.Errorf("%w (status %d): %s", ErrChatUpstreamError, resp.StatusCode, errBody)
+		return nil, route, fmt.Errorf("%w (status %d)", ErrChatUpstreamError, resp.StatusCode)
 	}
 	// Unreachable: the loop's last attempt always returns. Kept so the
 	// compiler sees a terminating statement.
@@ -526,7 +539,7 @@ func (s *ChatService) AllowedModels(ctx context.Context, userID, appID string) (
 		if name == "" {
 			name = id
 		}
-		out = append(out, ChatModelInfo{ID: id, DisplayName: name, Provider: m.Provider, Default: id == s.catalog.DefaultModel, InputModalities: m.NormalizedInputModalities()})
+		out = append(out, ChatModelInfo{ID: id, DisplayName: name, Provider: m.Provider, Default: id == s.catalog.DefaultModel, InputModalities: m.NormalizedInputModalities(), SupportsVision: m.AcceptsImages(), SupportsReasoning: m.SupportsReasoning, ContextWindow: m.ContextWindow, MaxOutputTokens: m.MaxOutputTokens})
 	}
 	return out, nil
 }
@@ -555,12 +568,12 @@ func (s *ChatService) accessPlan(ctx context.Context, userID, appID string, now 
 		}
 		return nil, fmt.Errorf("get subscription: %w", err)
 	}
-	if sub == nil {
+	if sub == nil || sub.PlanID == "free" {
 		return nil, ErrChatNoAccess
 	}
 	// NULL expires_at means "never expires" (pre-2026-07-27 rows); a
 	// non-nil past expiry is an expired subscription.
-	if sub.ExpiresAt != nil && sub.ExpiresAt.Before(now) {
+	if isExpiredAt(sub, now) {
 		return nil, ErrChatNoAccess
 	}
 
@@ -671,4 +684,72 @@ func capUpstreamMessage(msg string) string {
 		cut = cut[:len(cut)-1]
 	}
 	return cut + "…"
+}
+
+// MembershipPlan applies the same app and membership checks when /chat is
+// backed by the inference gateway. A billing account can outlive a trial.
+func (s *ChatService) MembershipPlan(ctx context.Context, userID, appID string) (*model.Plan, error) {
+	ctx, cancel := context.WithTimeout(ctx, chatAccessTimeout)
+	defer cancel()
+	return s.accessPlan(ctx, userID, appID, time.Now())
+}
+
+// EstimateCompletionUsage follows the gateway bytes-based fallback when
+// an otherwise valid Chat Completion lacks provider-reported token counts.
+func EstimateCompletionUsage(req model.ChatRequest, data []byte) llm.StreamUsage {
+	input := gateway.EstimateInputTokens(providerChatRequest(req, req.Model))
+	var output int64
+	if decoded, err := providers.NewOpenAIChat().DecodeNonStream(data); err == nil && decoded.ContentBytes > 0 {
+		output = max(1, decoded.ContentBytes/2)
+	}
+	return llm.StreamUsage{InputTokens: int(input), OutputTokens: int(output), OK: true}
+}
+
+// ReadCompletion bounds buffered responses independently of the prompt budget.
+func ReadCompletion(body io.Reader) ([]byte, error) {
+	const limit = 8 << 20
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil || len(data) > limit {
+		return nil, ErrChatUpstreamError
+	}
+	return data, nil
+}
+
+// providerChatRequest is shared by the legacy router and the metered gateway.
+// Only supported parameters are exported. In particular session_id stays local.
+func providerChatRequest(req model.ChatRequest, modelID string) *providers.ChatRequest {
+	p := map[string]any{}
+	if req.Temperature != nil {
+		p["temperature"] = *req.Temperature
+	}
+	if req.TopP != nil {
+		p["top_p"] = *req.TopP
+	}
+	if req.Seed != nil {
+		p["seed"] = *req.Seed
+	}
+	if req.ParallelToolCalls != nil {
+		p["parallel_tool_calls"] = *req.ParallelToolCalls
+	}
+	if len(req.Stop) > 0 {
+		p["stop"] = req.Stop
+	}
+	if bytes.Equal(req.ResponseFormat, []byte("null")) {
+		req.ResponseFormat = nil
+	}
+	limit := req.MaxTokens
+	if req.MaxCompletionTokens != nil {
+		limit = req.MaxCompletionTokens
+	}
+	if req.ReasoningEffort == "none" {
+		off := false
+		req.ThinkingEnabled = &off
+		req.ReasoningEffort = ""
+	}
+	return &providers.ChatRequest{
+		Model: modelID, Messages: req.Messages, Tools: req.Tools, ToolChoice: req.ToolChoice,
+		Stream: req.Streaming(), StreamOptions: req.StreamOptions, ResponseFormat: req.ResponseFormat,
+		MaxTokens: limit, UseCompletionTokens: req.MaxCompletionTokens != nil, ThinkingEnabled: req.ThinkingEnabled,
+		ReasoningEffort: req.ReasoningEffort, Passthrough: p,
+	}
 }

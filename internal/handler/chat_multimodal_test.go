@@ -40,7 +40,7 @@ func TestValidateChatMessages_RejectsImageOutsideUser(t *testing.T) {
 		mustPartsMsg(t, `{"role":"system","content":[{"type":"image_url","image_url":{"url":"https://x.test/a.png"}}]}`),
 		{Role: "user", Content: "hi"},
 	}
-	if msg := validateChatMessages(msgs); msg != "image parts are only allowed in user messages" {
+	if msg := validateChatMessages(msgs); msg != "image parts are only allowed in user and tool messages" {
 		t.Fatalf("msg=%q", msg)
 	}
 }
@@ -86,16 +86,14 @@ func TestValidateChatMessages_RejectsUndecodableBase64AsInvalidURL(t *testing.T)
 	}
 }
 
-func TestValidateChatMessages_RejectsEmptyTextOnlyParts(t *testing.T) {
-	// 与 content:"" 同口径:text parts 全为空且无图片的 parts 数组不是
-	// 合法 content;content:[] 归位为 "" 后同样被拒(归一化行为不变)。
+func TestValidateChatMessages_AcceptsEmptyTextOnlyParts(t *testing.T) {
 	for _, raw := range []string{
 		`{"role":"user","content":[{"type":"text","text":""}]}`,
 		`{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":""}]}`,
 		`{"role":"user","content":[]}`,
 	} {
 		msgs := []model.ChatMessage{mustPartsMsg(t, raw)}
-		if msg := validateChatMessages(msgs); msg != "message content is required" {
+		if msg := validateChatMessages(msgs); msg != "" {
 			t.Fatalf("%s: msg=%q", raw, msg)
 		}
 	}
@@ -110,28 +108,12 @@ func TestValidateChatMessages_EmptyTextPartWithImagePasses(t *testing.T) {
 	}
 }
 
-func TestValidateChatMessages_ImageLimits(t *testing.T) {
-	part := `{"type":"image_url","image_url":{"url":"https://x.test/a.png"}}`
-	parts := strings.Repeat(part+",", model.ChatMaxImages) + part
-	msgs := []model.ChatMessage{mustPartsMsg(t, `{"role":"user","content":[`+parts+`]}`)}
-	if msg := validateChatMessages(msgs); msg != "too many images" {
-		t.Fatalf("count: msg=%q", msg)
-	}
-	big := "data:image/png;base64," + strings.Repeat("A", model.ChatMaxImageBytes)
-	msgs = []model.ChatMessage{mustPartsMsg(t, `{"role":"user","content":[{"type":"image_url","image_url":{"url":"`+big+`"}}]}`)}
-	if msg := validateChatMessages(msgs); msg != "image too large" {
-		t.Fatalf("size: msg=%q", msg)
-	}
-	// 合计超限：4 张各 ~1 MiB 以下但总和 > 3 MiB（每张 0.8 MiB URL 不行——URL
-	// 超 ChatMaxImageBytes；用 data URI 前缀填充）。构造 4×(768KiB+1) base64：
-	chunk := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAA==" + strings.Repeat("A", 768<<10)
-	var four []string
-	for i := 0; i < 4; i++ {
-		four = append(four, `{"type":"image_url","image_url":{"url":"`+chunk+`"}}`)
-	}
-	msgs = []model.ChatMessage{mustPartsMsg(t, `{"role":"user","content":[`+strings.Join(four, ",")+`]}`)}
-	if msg := validateChatMessages(msgs); msg != "images too large in total" {
-		t.Fatalf("total: msg=%q", msg)
+func TestValidateChatMessages_LargeImages(t *testing.T) {
+	uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n"+strings.Repeat("x", 1<<20)))
+	part := `{"type":"image_url","image_url":{"url":"` + uri + `"}}`
+	msgs := []model.ChatMessage{mustPartsMsg(t, `{"role":"user","content":[`+strings.Repeat(part+",", 5)+part+`]}`)}
+	if msg := validateChatMessages(msgs); msg != "" {
+		t.Fatal(msg)
 	}
 }
 

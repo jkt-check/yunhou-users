@@ -202,3 +202,27 @@ func (r *Resolver) AuthorizedModelIDs(ctx context.Context, p *domain.Principal, 
 	}
 	return out, nil
 }
+
+// KayaModelIDs follows SelectEntitlement's plan-before-gift precedence.
+// A wallet cannot expand a desktop membership's model selection.
+func (r *Resolver) KayaModelIDs(ctx context.Context, p *domain.Principal) ([]string, error) {
+	ents, err := r.store.ListActiveEntitlements(ctx, p.BillingAccountID, r.now())
+	if err != nil {
+		return nil, err
+	}
+	var plan, gifts []string
+	for _, e := range ents {
+		switch e.SourceType {
+		case domain.SourcePAYG:
+			continue
+		case domain.SourceGrant:
+			gifts = append(gifts, e.ModelIDs...)
+		default:
+			plan = append(plan, e.ModelIDs...)
+		}
+	}
+	if len(plan) > 0 {
+		return plan, nil
+	}
+	return gifts, nil
+}

@@ -44,7 +44,10 @@ type Model struct {
 	OutputPerMtok float64 `json:"output_price_per_mtok"`
 	// MaxTokens is only sent to Anthropic-protocol providers (the API
 	// requires it). 0 → provider default 8192 at translation time.
-	MaxTokens int `json:"max_tokens,omitempty"`
+	MaxTokens         int   `json:"max_tokens,omitempty"`
+	SupportsReasoning *bool `json:"supports_reasoning,omitempty"`
+	ContextWindow     int   `json:"context_window,omitempty"`
+	MaxOutputTokens   int   `json:"max_output_tokens,omitempty"`
 	// InputModalities lists accepted input modalities ("text", "image");
 	// empty/missing defaults to ["text","image"] (default-on) — declare
 	// ["text"] explicitly to keep a model text-only. Gates multimodal /chat.

@@ -2709,6 +2709,13 @@ func TestAuthService_LoginWithProfile_TrialGrant(t *testing.T) {
 		}
 
 		sub := sr.byUserID[resp.User.ID]
+		refreshed, err := svc.RefreshToken(ctx, resp.RefreshToken, "yundian")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if refreshed.Plan != "trial" || refreshed.Status != "active" || !refreshed.HasAccess || refreshed.TrialExpiresAt == nil || refreshed.SubscriptionExpiresAt != nil || refreshed.Subscription.Plan != "trial" {
+			t.Fatalf("trial refresh: %+v", refreshed.AccessState)
+		}
 		if sub == nil {
 			t.Fatal("expected a trial subscription row for the new user")
 		}
@@ -2994,6 +3001,9 @@ func TestAuthService_SubscriptionInfo_ChannelAutoRenew(t *testing.T) {
 		}
 		if resp.Subscription == nil {
 			t.Fatal("Subscription is nil")
+		}
+		if resp.Plan != "monthly" || resp.Status != "active" || !resp.HasAccess || resp.TrialExpiresAt != nil || resp.SubscriptionExpiresAt == nil || !resp.SubscriptionExpiresAt.Equal(*resp.Subscription.ExpiresAt) {
+			t.Fatalf("paid refresh: %+v", resp.AccessState)
 		}
 		if resp.Subscription.Channel == nil || *resp.Subscription.Channel != "paddle" {
 			t.Errorf("Subscription.Channel = %v, want paddle", resp.Subscription.Channel)

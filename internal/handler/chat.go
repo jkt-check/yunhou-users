@@ -17,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/yunhou/users/internal/inference/domain"
 	"github.com/yunhou/users/internal/llm"
 	"github.com/yunhou/users/internal/middleware"
 	"github.com/yunhou/users/internal/model"
@@ -38,26 +39,21 @@ import (
 type ChatHandler struct {
 	svc       service.ChatStreamer
 	accessLog *log.Logger
+	// Bound simultaneous large uploads and their in-memory request/response
+	// lifetimes separately from the common small-request path.
+	largeRequests chan struct{}
 }
 
 func NewChatHandler(svc service.ChatStreamer, accessLog *log.Logger) *ChatHandler {
-	return &ChatHandler{svc: svc, accessLog: accessLog}
+	return &ChatHandler{svc: svc, accessLog: accessLog, largeRequests: make(chan struct{}, 2)}
 }
 
 // chatStreamBufSize is the relay chunk size. 32 KiB balances flush latency
 // against syscall overhead for the SSE relay loop.
 const chatStreamBufSize = 32 << 10
 
-// chatMaxBodyBytes caps the total request body size. Legal payloads after
-// the R6 context unlock: message contents ≤4 MiB (ChatMaxTotalBytes) +
-// reasoning_content replay (unbounded by design — long thinking chains are
-// legitimate input, see model.ChatMessage) + tools ≤32 KiB + JSON overhead —
-// 8 MiB covers the message budget twice over while still bounding
-// MaxBytesReader allocation for hostile bodies. Must stay below the nginx
-// /chat client_max_body_size (10m in deploy ops/nginx/gateway.conf) with
-// enough margin that over-limit requests reach this handler's 400 JSON
-// rather than an nginx 413.
-const chatMaxBodyBytes = 8 << 20
+// Keep in sync with every nginx location = /chat.
+const chatMaxBodyBytes = 64 << 20
 
 // chatWriteTimeout is the per-response write deadline for /chat streams,
 // set via http.ResponseController. Slightly above ChatService's 15m upstream
@@ -92,18 +88,79 @@ type chatAccessEntry struct {
 	OutputTruncated bool                `json:"output_truncated,omitempty"`
 }
 
+// Acquire only when the body actually exceeds 8 MiB. Small chunked
+// requests should never consume a large-upload slot for the life of an SSE.
+type chatUpload struct {
+	io.Reader
+	slots      chan struct{}
+	read       int
+	held, busy bool
+}
+
+func (r *chatUpload) Read(p []byte) (int, error) {
+	const threshold = 8 << 20
+	if !r.held {
+		if r.read >= threshold {
+			select {
+			case r.slots <- struct{}{}:
+				r.held = true
+			default:
+				r.busy = true
+				return 0, errors.New("large upload limit")
+			}
+		} else {
+			p = p[:min(len(p), threshold-r.read)]
+		}
+	}
+	n, err := r.Reader.Read(p)
+	r.read += n
+	return n, err
+}
+func (r *chatUpload) release() {
+	if r.held {
+		<-r.slots
+	}
+}
+
 // StreamChat handles POST /chat.
 func (h *ChatHandler) StreamChat(c *gin.Context) {
 	started := time.Now()
 	userID := c.GetString(middleware.ContextUserID)
 	appID := c.GetString(middleware.ContextAppID)
 
-	// 请求体总大小上限(滥用面):R6 后合法负载 = messages(≤4 MiB 内容)
-	// + reasoning_content 回放 + tools(≤32 KiB),8 MiB 兜底,超限拒绝。
+	// The global http.Server.WriteTimeout (25s) is an absolute deadline set
+	// once per request — it would hard-cut a stream that legitimately runs
+	// longer. Give this response its own, chat-sized write deadline instead:
+	// slightly above chatUpstreamTimeout (15m) so the stream ends by timeout
+	// cancellation, never by a mid-stream write kill. SetWriteDeadline only
+	// fails when a wrapper hides the underlying connection — log it, because
+	// then the 25s WriteTimeout silently comes back into force.
+	rc := http.NewResponseController(c.Writer)
+	if err := rc.SetWriteDeadline(time.Now().Add(chatWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		log.Printf("chat: set write deadline: %v", err)
+	}
+
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, chatMaxBodyBytes)
+	reader := &chatUpload{Reader: c.Request.Body, slots: h.largeRequests}
+	defer reader.release()
 
 	var req model.ChatRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	decoder := json.NewDecoder(reader)
+	err := decoder.Decode(&req)
+	if err == nil {
+		err = decoder.Decode(new(json.RawMessage))
+		if err != io.EOF {
+			err = errors.New("invalid trailing data")
+		} else {
+			err = nil
+		}
+	}
+	if reader.busy {
+		c.Header("Retry-After", "2")
+		writeChatError(c, 429, "too many large chat requests", nil)
+		return
+	}
+	if err != nil {
 		// Fixed client message: err.Error() would reflect binding/struct
 		// internals to the caller.
 		h.logAccess(started, userID, appID, req.Model, req, "error", "invalid request body", "", nil)
@@ -131,7 +188,15 @@ func (h *ChatHandler) StreamChat(c *gin.Context) {
 		return
 	}
 
-	resp, route, err := h.svc.StreamChat(c.Request.Context(), userID, appID, req.Model, req.Messages, req.Tools, req.ThinkingEnabled)
+	if (req.MaxTokens != nil && *req.MaxTokens <= 0) || (req.MaxCompletionTokens != nil && *req.MaxCompletionTokens <= 0) ||
+		(req.ReasoningEffort != "" && req.ReasoningEffort != "none" && !domain.ValidReasoningEffort(req.ReasoningEffort)) {
+		h.logAccess(started, userID, appID, req.Model, req, "error", "invalid chat parameters", "", nil)
+		writeChatError(c, 400, "invalid chat parameters", nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Minute)
+	defer cancel()
+	resp, route, err := h.svc.Chat(ctx, userID, appID, req)
 	if err != nil {
 		status, msg := chatErrorMapping(err)
 		var rej *service.ChatUpstreamRejection
@@ -140,6 +205,13 @@ func (h *ChatHandler) StreamChat(c *gin.Context) {
 			// Retry-After 取 5s：短于 chatLimiter refill,避免重试风暴放大。
 			c.Header("Retry-After", "5")
 		} else {
+			var rateErr *service.ChatRateError
+			if status == http.StatusTooManyRequests {
+				c.Header("Retry-After", "1")
+				if errors.As(err, &rateErr) && rateErr.RetryAfter != "" {
+					c.Header("Retry-After", rateErr.RetryAfter)
+				}
+			}
 			var lim *service.ChatLimitError
 			if errors.As(err, &lim) && lim.Code == "rate_limited" && lim.RetryAfterSeconds > 0 {
 				c.Header("Retry-After", strconv.Itoa(lim.RetryAfterSeconds))
@@ -151,6 +223,10 @@ func (h *ChatHandler) StreamChat(c *gin.Context) {
 	}
 	defer resp.Body.Close()
 
+	if !req.Streaming() {
+		h.completion(c, resp, route, started, userID, appID, req)
+		return
+	}
 	c.Status(http.StatusOK)
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
@@ -159,26 +235,18 @@ func (h *ChatHandler) StreamChat(c *gin.Context) {
 	// held until the proxy buffer fills and the typewriter UX is lost.
 	c.Header("X-Accel-Buffering", "no")
 
-	// The global http.Server.WriteTimeout (25s) is an absolute deadline set
-	// once per request — it would hard-cut a stream that legitimately runs
-	// longer. Give this response its own, chat-sized write deadline instead:
-	// slightly above chatUpstreamTimeout (15m) so the stream ends by timeout
-	// cancellation, never by a mid-stream write kill. SetWriteDeadline only
-	// fails when a wrapper hides the underlying connection — log it, because
-	// then the 25s WriteTimeout silently comes back into force.
-	rc := http.NewResponseController(c.Writer)
-	if err := rc.SetWriteDeadline(time.Now().Add(chatWriteTimeout)); err != nil {
-		log.Printf("chat: set write deadline: %v", err)
+	var dst flushWriter = c.Writer
+	if bytes.Equal(req.StreamOptions["include_usage"], []byte("false")) {
+		dst = &hideUsageWriter{flushWriter: c.Writer}
 	}
-
-	raw, result, usage := relayChatSSE(c.Writer, resp.Body)
+	raw, result, usage := relayChatSSE(dst, resp.Body)
 	if result == chatRelayUpstreamBroke {
 		// Upstream died mid-stream (no [DONE] relayed): a clean EOF here
 		// would make kaya render the partial answer as complete. Inject an
 		// in-stream error event (kaya parses the error key) before ending
 		// the response. Bytes already relayed are untouched; a write error
 		// means the client is also gone, which changes nothing.
-		_, _ = io.WriteString(c.Writer, chatUpstreamBrokeEvent)
+		_, _ = io.WriteString(c.Writer, "\n\n"+chatUpstreamBrokeEvent)
 		c.Writer.Flush()
 	}
 	output := extractChatOutput(raw)
@@ -206,6 +274,50 @@ func (h *ChatHandler) StreamChat(c *gin.Context) {
 	// chunk read from upstream. context.WithoutCancel: the request ctx is
 	// already cancelled when the client disconnected mid-stream, but the
 	// consumed tokens are a real spend and must still be recorded.
+	h.record(c, route, started, userID, appID, req, status, errMsg, output, usage)
+}
+
+func (h *ChatHandler) completion(c *gin.Context, resp *http.Response, route *service.ChatRoute, started time.Time, userID, appID string, req model.ChatRequest) {
+	data, err := service.ReadCompletion(resp.Body)
+	var result struct {
+		Object  string `json:"object"`
+		Choices []struct {
+			Message *struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage *struct {
+			Prompt     int `json:"prompt_tokens"`
+			Completion int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err != nil || json.Unmarshal(data, &result) != nil || result.Object != "chat.completion" || len(result.Choices) == 0 || result.Choices[0].Message == nil {
+		msg := service.ErrChatUpstreamError.Error()
+		writeChatError(c, http.StatusBadGateway, msg, nil)
+		h.record(c, route, started, userID, appID, req, "upstream_error", msg, "", llm.StreamUsage{})
+		return
+	}
+	var usage llm.StreamUsage
+	if result.Usage != nil {
+		usage = llm.StreamUsage{InputTokens: result.Usage.Prompt, OutputTokens: result.Usage.Completion, OK: true}
+	} else {
+		// Preserve valid completions from providers omitting usage. Reuse
+		// the gateway's settlement estimate and mark the fallback explicitly.
+		usage = service.EstimateCompletionUsage(req, data)
+		var resultFields map[string]json.RawMessage
+		_ = json.Unmarshal(data, &resultFields)
+		resultFields["usage"], _ = json.Marshal(map[string]any{"prompt_tokens": usage.InputTokens, "completion_tokens": usage.OutputTokens, "total_tokens": usage.InputTokens + usage.OutputTokens, "estimated": true})
+		data, _ = json.Marshal(resultFields)
+	}
+	c.Header("Content-Type", "application/json")
+	status := "ok"
+	if _, err := c.Writer.Write(data); err != nil {
+		status = "disconnected"
+	}
+	h.record(c, route, started, userID, appID, req, status, "", result.Choices[0].Message.Content, usage)
+}
+
+func (h *ChatHandler) record(c *gin.Context, route *service.ChatRoute, started time.Time, userID, appID string, req model.ChatRequest, status, errMsg, output string, usage llm.StreamUsage) {
 	if route != nil {
 		usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
 		h.svc.RecordUsage(usageCtx, userID, appID, route, status, usage.InputTokens, usage.OutputTokens)
@@ -276,10 +388,10 @@ func chatErrorMapping(err error) (int, string) {
 	case errors.Is(err, service.ErrChatUpstreamRejected):
 		// Upstream 4xx (≠429) — permanent; retrying the same request will
 		// fail again, so the message must not invite a retry.
-		log.Printf("chat: upstream rejected: %v", err)
+		log.Print("chat: upstream rejected")
 		return http.StatusBadGateway, service.ErrChatUpstreamRejected.Error()
 	case errors.Is(err, service.ErrChatUpstreamError):
-		log.Printf("chat: upstream error: %v", err)
+		log.Print("chat: upstream error")
 		return http.StatusBadGateway, service.ErrChatUpstreamError.Error()
 	case errors.Is(err, service.ErrChatUnknownModel):
 		return http.StatusBadRequest, service.ErrChatUnknownModel.Error()
@@ -293,7 +405,7 @@ func chatErrorMapping(err error) (int, string) {
 		// T8: 能力不兼容（无部署能承载图片/推理档位）—— 400，零出站。
 		return http.StatusBadRequest, service.ErrChatCapabilityUnsupported.Error()
 	default:
-		log.Printf("chat: internal error: %v", err)
+		log.Printf("chat: internal error (%T)", err)
 		return http.StatusInternalServerError, "internal error"
 	}
 }
@@ -312,25 +424,15 @@ func (h *ChatHandler) logAccess(started time.Time, userID, appID, modelID string
 	if h.accessLog == nil {
 		return
 	}
-	// modelID can be the RAW client value (validation-failure paths): the
-	// >64-char rejection still logs it, and the body cap would let one audit
-	// line carry ~300 KiB of junk. Cap it here so no call site can forget.
-	if len(modelID) > model.ChatMaxModelLen {
-		cut, _ := truncateUTF8(modelID, model.ChatMaxModelLen)
-		modelID = cut + "…"
-	}
+	modelID = logField(modelID, model.ChatMaxModelLen)
 	realBytes := len(output)
-	output, truncated := truncateChatOutput(output)
-	input, inputTruncated := truncateChatInput(req.Messages)
-	if capped, reasoningCut := capChatReasoning(input); reasoningCut {
-		input = capped
-		inputTruncated = true
-	}
+	output, truncated := truncateChatOutput(redactImage(output))
+	input, inputTruncated := auditMessages(req.Messages)
 	entry := chatAccessEntry{
 		TS:              started.Format(time.RFC3339),
 		UserID:          userID,
 		AppID:           appID,
-		SessionID:       req.SessionID,
+		SessionID:       logField(req.SessionID, model.ChatMaxSessionIDLen),
 		Model:           modelID,
 		Status:          status,
 		Error:           errMsg,
@@ -354,6 +456,63 @@ func (h *ChatHandler) logAccess(started time.Time, userID, appID, modelID string
 		return // log.Logger swallows write errors; don't fail the request for auditing
 	}
 	h.accessLog.Println(string(b))
+}
+
+// Redact the whole field, including malformed or truncated data URIs. This
+// also covers echoed data in tool arguments, reasoning and upstream output.
+func redactImage(s string) string {
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "data:image") || strings.Contains(lower, ";base64,") {
+		return "[image omitted]"
+	}
+	return s
+}
+
+func logField(s string, limit int) string {
+	s = redactImage(s)
+	if cut, ok := truncateUTF8(s, limit); ok {
+		return cut + "…"
+	}
+	return s
+}
+
+func auditMessages(messages []model.ChatMessage) ([]model.ChatMessage, bool) {
+	const maxLoggedMessages = 32
+	const maxCalls = 16
+	cut := len(messages) > maxLoggedMessages
+	input := append([]model.ChatMessage(nil), messages[:min(len(messages), maxLoggedMessages)]...)
+	for i := range input {
+		m := &input[i]
+		m.Content = redactImage(m.Content)
+		if m.HasImages() {
+			m.Content += " [image omitted]"
+		}
+		m.ContentParts = nil
+		m.ReasoningContent = redactImage(m.ReasoningContent)
+		m.Role = logField(m.Role, 32)
+		m.Name = logField(m.Name, 64)
+		m.ToolCallID = logField(m.ToolCallID, 128)
+		if m.Refusal != nil {
+			v := logField(*m.Refusal, chatInputLogCap)
+			m.Refusal = &v
+		}
+		n := min(maxCalls, len(m.ToolCalls))
+		cut = cut || n < len(m.ToolCalls)
+		m.ToolCalls = append([]model.ToolCall(nil), m.ToolCalls[:n]...)
+		for j := range m.ToolCalls {
+			tc := &m.ToolCalls[j]
+			tc.ID = logField(tc.ID, 128)
+			tc.Type = logField(tc.Type, 32)
+			tc.Function.Name = logField(tc.Function.Name, 64)
+			// Arguments can encode an arbitrarily nested, escaped image URI.
+			if tc.Function.Arguments != "" {
+				tc.Function.Arguments = "[arguments omitted]"
+			}
+		}
+	}
+	input, contentCut := truncateChatInput(input)
+	input, reasoningCut := capChatReasoning(input)
+	return input, cut || contentCut || reasoningCut
 }
 
 // chatTotalBytes sums message content + reasoning + image_url lengths in
@@ -517,7 +676,7 @@ func relayChatSSE(w flushWriter, body io.Reader) ([]byte, chatRelayResult, llm.S
 			}
 		}
 		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
+			if errors.Is(readErr, io.EOF) && tracker.Terminal() {
 				return captured.Bytes(), chatRelayOK, tracker.Usage() // clean end of stream
 			}
 			return captured.Bytes(), chatRelayUpstreamBroke, tracker.Usage() // upstream broke mid-stream
@@ -525,20 +684,17 @@ func relayChatSSE(w flushWriter, body io.Reader) ([]byte, chatRelayResult, llm.S
 	}
 }
 
-// extractChatOutput parses an OpenAI-compatible SSE stream and concatenates
-// the delta content — the text the user actually saw. Non-standard events
-// are skipped; if nothing parses (e.g. an error event stream), the raw
-// payload is returned as a fallback so the log still shows something.
+// Only audit the decoded content of complete JSON events. Raw SSE may
+// contain escaped or fragmented image URIs, including in provider errors.
 func extractChatOutput(raw []byte) string {
 	var sb strings.Builder
-	sawData := false
-	parsed := 0
-	for _, event := range strings.Split(string(raw), "\n\n") {
+
+	for _, event := range strings.Split(string(raw), "\n") {
 		line := strings.TrimSpace(event)
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		sawData = true
+
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "[DONE]" {
 			break
@@ -551,15 +707,9 @@ func extractChatOutput(raw []byte) string {
 			} `json:"choices"`
 		}
 		if json.Unmarshal([]byte(payload), &chunk) == nil && len(chunk.Choices) > 0 {
-			parsed++
+
 			sb.WriteString(chunk.Choices[0].Delta.Content)
 		}
-	}
-	// Fall back to the raw payload when no data: event could be parsed at
-	// all (e.g. a CRLF-separated or otherwise non-standard stream would
-	// otherwise silently log an empty output).
-	if !sawData || parsed == 0 {
-		return string(raw)
 	}
 	return sb.String()
 }
@@ -573,66 +723,25 @@ func validateChatMessages(messages []model.ChatMessage) string {
 	if len(messages) > model.ChatMaxMessages {
 		return "too many messages"
 	}
-	total := 0
-	images, imageBytes := 0, 0
 	for _, m := range messages {
 		switch m.Role {
-		case "system", "user", "assistant", "tool":
+		case "system", "developer", "user", "assistant", "tool":
 		default:
 			return "invalid message role"
 		}
-		// content is required for text-bearing roles. Two cases are exempt
-		// (DeepSeek accepts empty content there): role=tool — a tool result
-		// that may legitimately be empty — and assistant turns that carry
-		// tool_calls (a pure tool-call turn, content empty by OpenAI
-		// convention). Everything else with empty content is rejected —
-		// including a parts array whose text parts are all empty and which
-		// carries no image parts: Content is the concatenation of the text
-		// parts, so it is "" there too, and HasImages is the only remaining
-		// legitimate content carrier (a pure-image message).
-		if m.Content == "" && !m.HasImages() && m.Role != "tool" && len(m.ToolCalls) == 0 {
-			return "message content is required"
-		}
-		if m.HasImages() {
-			// 图片只允许 user 轮（OpenAI/Anthropic 的交集；system/tool 带图
-			// 上游行为不一，入口统一拒绝好过歧义）。
-			if m.Role != "user" {
-				return "image parts are only allowed in user messages"
+		for _, p := range m.ContentParts {
+			if p.Type != "image_url" {
+				continue
 			}
-			for _, p := range m.ContentParts {
-				if p.Type != "image_url" || p.ImageURL == nil {
-					continue
-				}
-				images++
-				if images > model.ChatMaxImages {
-					return "too many images"
-				}
-				u := p.ImageURL.URL // 限额按 wire 字节（len），见 model 常量注释
-				if len(u) > model.ChatMaxImageBytes {
-					return "image too large"
-				}
-				imageBytes += len(u)
-				if imageBytes > model.ChatMaxTotalImageBytes {
-					return "images too large in total"
-				}
-				if msg := validateChatImageURL(u); msg != "" {
-					return msg
-				}
+			if m.Role != "user" && m.Role != "tool" {
+				return "image parts are only allowed in user and tool messages"
 			}
-		}
-		// System messages get their own budget (ChatMaxSystemBytes, synced
-		// with kaya's MAX_SYSTEM_BYTES). kaya's rendered system prompt is
-		// ~21-23 KB and is truncated client-side to that budget.
-		limit := model.ChatMaxMessageBytes
-		if m.Role == "system" {
-			limit = model.ChatMaxSystemBytes
-		}
-		if len(m.Content) > limit {
-			return "message content too long"
-		}
-		total += len(m.Content)
-		if total > model.ChatMaxTotalBytes {
-			return "total message content too long"
+			if p.ImageURL == nil {
+				return "invalid image_url"
+			}
+			if msg := validateChatImageURL(p.ImageURL.URL); msg != "" {
+				return msg
+			}
 		}
 	}
 	return ""
@@ -691,7 +800,6 @@ func validateChatTools(tools []json.RawMessage) string {
 	if len(tools) > model.ChatMaxTools {
 		return "too many tools"
 	}
-	total := 0
 	for _, t := range tools {
 		// 元素必须是 JSON 对象(工具 schema):`null`/`123`/`"str"`/`[]` 等
 		// 合法但非对象的值会透传上游 → 上游 400 → 客户端得到语义模糊的
@@ -704,10 +812,6 @@ func validateChatTools(tools []json.RawMessage) string {
 		trimmed := bytes.TrimSpace(t)
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			return "invalid tool definition"
-		}
-		total += len(trimmed)
-		if total > model.ChatMaxToolsBytes {
-			return "tools too large"
 		}
 	}
 	return ""
@@ -728,4 +832,59 @@ func writeChatError(c *gin.Context, status int, message string, rej *service.Cha
 		}
 	}
 	c.JSON(status, gin.H{"code": status, "data": data, "message": message})
+}
+
+// hideUsageWriter suppresses only the optional, empty-choices usage line.
+// The relay and gateway still meter it. Keep whitespace and unrecognized
+// events byte-for-byte and never buffer an arbitrarily long content delta.
+type hideUsageWriter struct {
+	flushWriter
+	line        []byte
+	passthrough bool
+}
+
+func (w *hideUsageWriter) Write(p []byte) (int, error) {
+	size := len(p)
+	for len(p) > 0 {
+		end := bytes.IndexByte(p, '\n') + 1
+		complete := end > 0
+		if !complete {
+			end = len(p)
+		}
+		if w.passthrough || len(w.line)+end > 64<<10 {
+			if len(w.line) > 0 {
+				if _, err := w.flushWriter.Write(w.line); err != nil {
+					return 0, err
+				}
+				w.line = nil
+			}
+			if _, err := w.flushWriter.Write(p[:end]); err != nil {
+				return 0, err
+			}
+			w.passthrough = !complete
+		} else {
+			w.line = append(w.line, p[:end]...)
+			if complete {
+				if !usageOnly(w.line) {
+					if _, err := w.flushWriter.Write(w.line); err != nil {
+						return 0, err
+					}
+				}
+				w.line = w.line[:0]
+			}
+		}
+		p = p[end:]
+	}
+	return size, nil
+}
+
+func usageOnly(line []byte) bool {
+	if !bytes.HasPrefix(line, []byte("data:")) || !bytes.Contains(line, []byte(`"usage"`)) {
+		return false
+	}
+	var chunk struct {
+		Choices []json.RawMessage `json:"choices"`
+		Usage   *struct{}         `json:"usage"`
+	}
+	return json.Unmarshal(line[5:], &chunk) == nil && chunk.Choices != nil && len(chunk.Choices) == 0 && chunk.Usage != nil
 }

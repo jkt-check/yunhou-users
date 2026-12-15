@@ -86,7 +86,7 @@ func TestRelayChatSSE_UpstreamBroke(t *testing.T) {
 }
 
 func TestRelayChatSSE_CaptureCap(t *testing.T) {
-	body := strings.Repeat("x", chatRawLogCap+10000)
+	body := strings.Repeat("x", chatRawLogCap+10000) + "\n\ndata: [DONE]\n\n"
 	w := &countingFlushWriter{}
 	captured, result, _ := relayChatSSE(w, strings.NewReader(body))
 	if result != chatRelayOK {

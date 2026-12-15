@@ -85,10 +85,22 @@ func (a *AnthropicMessages) BuildPayload(call *Call) ([]byte, error) {
 	}
 
 	var systemParts []string
+	if len(r.ResponseFormat) > 0 {
+		format, schema, err := responseFormat(r.ResponseFormat)
+		if err != nil {
+			return nil, err
+		}
+		if format == "json_schema" {
+			systemParts = append(systemParts, schemaPrompt(schema))
+		}
+		if format == "json_object" {
+			systemParts = append(systemParts, "Return only a JSON object.")
+		}
+	}
 	var msgs []map[string]any
 	for _, m := range r.Messages {
 		switch m.Role {
-		case "system":
+		case "system", "developer":
 			if m.Content != "" {
 				systemParts = append(systemParts, m.Content)
 			}
@@ -128,6 +140,9 @@ func (a *AnthropicMessages) BuildPayload(call *Call) ([]byte, error) {
 			msgs = append(msgs, map[string]any{"role": "assistant", "content": blocks})
 		case "tool":
 			block := map[string]any{"type": "tool_result", "tool_use_id": m.ToolCallID, "content": m.Content}
+			if m.HasImages() {
+				block["content"] = model.AnthropicUserBlocks(m)
+			}
 			// tool_result blocks must lead a user turn; consecutive OpenAI
 			// tool messages merge into one user message.
 			if n := len(msgs); n > 0 && msgs[n-1]["role"] == "user" {
@@ -225,6 +240,9 @@ func (a *AnthropicMessages) BuildPayload(call *Call) ([]byte, error) {
 		case "top_k":
 			payload["top_k"] = v
 		case "stop":
+			if raw, ok := v.(json.RawMessage); ok && len(raw) > 0 && raw[0] == '"' {
+				v = []json.RawMessage{raw}
+			}
 			payload["stop_sequences"] = v
 		case "parallel_tool_calls":
 			enabled, _ := v.(bool)

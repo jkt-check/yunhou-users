@@ -328,19 +328,29 @@ func Setup(
 	// facade 服务（INFERENCE_KAYA_CHAT_GATEWAY=1），否则保持旧 DeepSeek
 	// 直通。两条路径共用同一 handler（鉴权、限流、审计日志、SSE relay、
 	// 错误 shape 不变）。
-	chatLimiter := middleware.RateLimit(ctx, 10, 20)
+	// Independent per-user buckets keep picker refreshes and shared NATs
+	// from consuming the tool loop's burst allowance.
+	chatKey := func(c *gin.Context) string { return c.GetString(middleware.ContextUserID) }
+	reject := func(c *gin.Context, retry string) {
+		c.Header("Retry-After", retry)
+		c.AbortWithStatusJSON(429, gin.H{"code": 429, "data": nil, "message": "too many requests"})
+	}
+	chatLimiter := middleware.RateLimitWithKeyResponder(ctx, 20, 60, chatKey, reject)
+	modelsLimiter := middleware.RateLimitWithKeyResponder(ctx, 10, 20, chatKey, reject)
 	var chatStreamSvc service.ChatStreamer = chatSvc
 	if accessOps != nil && accessOps.KayaChat != nil {
+		accessOps.KayaChat.Membership = chatSvc
 		chatStreamSvc = accessOps.KayaChat
 	}
 	chatHandler := handler.NewChatHandler(chatStreamSvc, chatAccessLog)
-	engine.POST("/chat", chatLimiter, middleware.JWTAuth(tokenSvc), chatHandler.StreamChat)
+	engine.POST("/chat", middleware.JWTAuth(tokenSvc), chatLimiter, chatHandler.StreamChat)
 	// GET /chat/models (Kaya 模型选择契约):facade 路径用 inference 目录
 	// (N4a:无计费账号 → 403 对齐 legacy);否则用多模型 ChatService 的权益视图。
 	if accessOps != nil && accessOps.KayaChatModels != nil {
-		engine.GET("/chat/models", chatLimiter, middleware.JWTAuth(tokenSvc), accessOps.KayaChatModels.List)
+		accessOps.KayaChatModels.Membership = chatSvc
+		engine.GET("/chat/models", middleware.JWTAuth(tokenSvc), modelsLimiter, accessOps.KayaChatModels.List)
 	} else {
-		engine.GET("/chat/models", chatLimiter, middleware.JWTAuth(tokenSvc), chatHandler.GetModels)
+		engine.GET("/chat/models", middleware.JWTAuth(tokenSvc), modelsLimiter, chatHandler.GetModels)
 	}
 
 	// Relay(kaya 远程控制)。relayHandler 为 nil = relay 禁用(RELAY_TICKET_SECRET 未配置)。

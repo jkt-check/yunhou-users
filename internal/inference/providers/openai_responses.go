@@ -103,7 +103,7 @@ func (a *OpenAIResponses) BuildPayload(call *Call) ([]byte, error) {
 	input := make([]any, 0, len(r.Messages))
 	for _, m := range r.Messages {
 		switch m.Role {
-		case "system":
+		case "system", "developer":
 			if m.Content != "" {
 				instructions = append(instructions, m.Content)
 			}
@@ -160,6 +160,27 @@ func (a *OpenAIResponses) BuildPayload(call *Call) ([]byte, error) {
 		"max_output_tokens": call.OutputCap,
 		// 网关自建会话链，不要求上游存储（prompt 不落上游存储面）。
 		"store": false,
+	}
+	if len(r.ResponseFormat) > 0 {
+		kind, _, err := responseFormat(r.ResponseFormat)
+		if err != nil {
+			return nil, err
+		}
+		format := map[string]any{"type": kind}
+		if kind == "json_schema" {
+			var rf struct {
+				JSONSchema map[string]json.RawMessage `json:"json_schema"`
+			}
+			if err := json.Unmarshal(r.ResponseFormat, &rf); err != nil {
+				return nil, err
+			}
+			for _, k := range []string{"name", "description", "strict", "schema"} {
+				if v, ok := rf.JSONSchema[k]; ok {
+					format[k] = v
+				}
+			}
+		}
+		payload["text"] = map[string]any{"format": format}
 	}
 	if len(instructions) > 0 {
 		payload["instructions"] = strings.Join(instructions, "\n\n")

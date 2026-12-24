@@ -1,0 +1,14 @@
+/.github/                         @jkt-check
+/.config/wt.toml                  @jkt-check
+/.worktreeinclude                 @jkt-check
+/.contract-paths                  @jkt-check
+/.agents/skills/ship-stack/       @jkt-check
+/.agents/skills/ship-release/     @jkt-check
+/.claude/commands/ship-stack.md   @jkt-check
+/.claude/commands/ship-release.md @jkt-check
+/AGENTS.md                        @jkt-check
+/CLAUDE.md                        @jkt-check
+/REVIEW.md                        @jkt-check
+/CONCEPTS.md                      @jkt-check
+/scripts/local-peer-review.sh     @jkt-check
+/scripts/release-preflight.sh     @jkt-check

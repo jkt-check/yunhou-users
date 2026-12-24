@@ -3,6 +3,7 @@ bin/
 *.exe
 *.test
 .env
+.env*.local
 .worktrees/
 # L3 PayPal integration test artifacts
 tests/e2e-ui/node_modules/
@@ -10,5 +11,12 @@ tests/e2e-ui/test-results/
 tests/e2e-ui/playwright-report/
 tests/e2e-ui/blob-report/
 tests/e2e-ui/playwright/.cache/
-.claude/
+.claude/*
+!.claude/commands/
+.claude/worktrees/
+.gemini/worktrees/
+.superpowers/
+.wt-meta/
+.wt-target/
 cmd/probe-wechat/
+

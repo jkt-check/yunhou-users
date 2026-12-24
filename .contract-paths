@@ -1,0 +1,4 @@
+# .contract-paths — 跨模块脊柱契约与共享接口保护路径（配合 Gate 4b 原生保护的 migrations/ 等路径）
+# 修改以下路径须完成本地 contract-r1 六维契约深审、附带黄金单测，并挂 contract-spine 标签由人类终审
+docs/api/kaya-coding-plan.openapi.yaml
+internal/router/router.go

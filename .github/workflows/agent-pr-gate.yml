@@ -1,0 +1,348 @@
+name: Agent PR Governance Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+  merge_group:
+
+concurrency:
+  group: agent-pr-gate-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  governance-and-verify:
+    name: governance-and-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history for merge-base diffing
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve True Merge-Base and Head SHAs
+        id: shas
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              git fetch origin "$PR_BASE" --quiet 2>/dev/null || git fetch origin "$BASE_REF" --quiet || true
+            fi
+            if ! git cat-file -e "${PR_HEAD}^{commit}" 2>/dev/null; then
+              git fetch origin "$PR_HEAD" --quiet 2>/dev/null || true
+            fi
+            if git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              BASE_CANDIDATE="$PR_BASE"
+            else
+              git fetch origin "$BASE_REF" --quiet || true
+              BASE_CANDIDATE="origin/${BASE_REF}"
+            fi
+            MBASE="$(git merge-base "$BASE_CANDIDATE" "$PR_HEAD" 2>/dev/null || git rev-parse "$BASE_CANDIDATE")"
+            echo "base=${MBASE}" >> "$GITHUB_OUTPUT"
+            echo "head=${PR_HEAD}" >> "$GITHUB_OUTPUT"
+          else
+            if ! git cat-file -e "${MG_BASE}^{commit}" 2>/dev/null; then
+              git fetch origin "$MG_BASE" --quiet 2>/dev/null || true
+            fi
+            if ! git cat-file -e "${MG_HEAD}^{commit}" 2>/dev/null; then
+              git fetch origin "$MG_HEAD" --quiet 2>/dev/null || true
+            fi
+            echo "base=${MG_BASE}" >> "$GITHUB_OUTPUT"
+            echo "head=${MG_HEAD}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Gate 0 — Optional Release Freeze Soft Lock (Active Only When RELEASE_FREEZE_TAG Is Set)
+        if: github.event_name == 'pull_request'
+        env:
+          FREEZE_TAG: ${{ vars.RELEASE_FREEZE_TAG }}
+          BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          if [[ -n "$FREEZE_TAG" ]] && [[ "$BASE_REF" == "$DEFAULT_BRANCH" ]]; then
+            if ! grep -Eq '"(release-train|allow-governance-edit)"' <<< "$PR_LABELS"; then
+              echo "::error::主干当前处于显式封版软锁定期 (${FREEZE_TAG})，仅放行携带 release-train 或 allow-governance-edit 标签的发版修复/回流 PR！封版完成后将自动解锁。"
+              exit 1
+            fi
+          fi
+
+      - name: Gate 1 — Protected Governance, Built-in Skills and CI Path Guard
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          HIT_PROTECTED="$(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA" | awk '
+            index($0, ".github/") == 1 { hit=1 }
+            index($0, ".agents/skills/ship-stack/") == 1 { hit=1 }
+            index($0, ".agents/skills/ship-release/") == 1 { hit=1 }
+            $0 == ".claude/commands/ship-stack.md" { hit=1 }
+            $0 == ".claude/commands/ship-release.md" { hit=1 }
+            $0 == "scripts/local-peer-review.sh" { hit=1 }
+            $0 == "scripts/release-preflight.sh" { hit=1 }
+            $0 == ".config/wt.toml" { hit=1 }
+            $0 == ".worktreeinclude" { hit=1 }
+            $0 == ".contract-paths" { hit=1 }
+            $0 == "REVIEW.md" { hit=1 }
+            $0 == "AGENTS.md" { hit=1 }
+            $0 == "CLAUDE.md" { hit=1 }
+            $0 == "CONCEPTS.md" { hit=1 }
+            END { print hit + 0 }
+          ')"
+          if (( HIT_PROTECTED == 1 )); then
+            if ! grep -Fq '"allow-governance-edit"' <<< "$PR_LABELS"; then
+              echo "::error::禁止常规 Agent PR 修改治理宪章（含 AGENTS.md / CLAUDE.md / REVIEW.md / CONCEPTS.md）、内置 /ship-stack 与 /ship-release 技能、本地评审/发版预检脚本或 CI 门禁！确属基建维护请添加 allow-governance-edit 标签。"
+              exit 1
+            fi
+          fi
+
+      - name: Gate 2 — Declared File Bounds Strict Boundary Check
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          if grep -Eq '"(allow-scope-expansion|mechanical-codemod|allow-governance-edit)"' <<< "$PR_LABELS"; then
+            exit 0
+          fi
+          BOUNDS="$(awk '
+            { gsub(/\r$/, "") }
+            /Declared File Bounds/ { in_sec=1; next }
+            in_sec && /^\140\140\140/ { if (in_code) exit; in_code=1; next }
+            in_code && !/^[ \t]*(#|$)/ {
+              sub(/[ \t]+#.*$/, "")
+              gsub(/^[ \t]+|[ \t]+$/, "")
+              sub(/^[-*][ \t]+/, "")
+              gsub(/^\140|\140$/, "")
+              gsub(/^[ \t]+|[ \t]+$/, "")
+              gsub(/\\/, "/")
+              sub(/^\.\//, "")
+              sub(/^\//, "")
+              sub(/\/\*\*?$/, "/")
+              if ($0 == "") $0 = "."
+              print
+            }
+          ' <<< "$PR_BODY")"
+          if [[ -z "$BOUNDS" ]]; then
+            echo "::warning::PR 描述未填写 Declared File Bounds，建议明确列出授权修改目录或文件。"
+            exit 0
+          fi
+          while IFS= read -r bcheck; do
+            if [[ "$bcheck" == "." ]] || [[ "$bcheck" =~ ^\*+/?$ ]]; then
+              echo "::error::Declared File Bounds 严禁填写全局通配符 ('$bcheck')，请列出具体目录或文件路径！"
+              exit 1
+            fi
+          done <<< "$BOUNDS"
+          OUT_OF_BOUNDS=0
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            MATCHED=0
+            # 允许随业务 PR 同车新增/更新常规非符号链接的 docs/solutions/**/*.md 经验沉淀文档（兼容 UTF-8 文件名；删除、可执行文件、隐藏/横杠前缀或符号链接仍须显式授权）
+            if [[ "$file" == "docs/solutions/.gitkeep" ]] || { [[ "$file" == docs/solutions/*.md ]] && [[ "$file" != *//* ]] && [[ "$file" != *\\* ]] && [[ ! "$file" =~ (^|/)[.-] ]] && [[ ! "$file" =~ [[:cntrl:]] ]]; }; then
+              SOL_OK="$(git --literal-pathspecs -c core.quotepath=false ls-tree "$HEAD_SHA" -- "$file" | SOL_FILE="$file" awk -F '\t' '$2 == ENVIRON["SOL_FILE"] { split($1, a, " "); if (a[1] == "100644" && a[2] == "blob") print "1"; exit }')"
+              if [[ "$SOL_OK" == "1" ]]; then
+                MATCHED=1
+              fi
+            fi
+            if (( MATCHED == 0 )); then
+              while IFS= read -r bound; do
+                [[ -z "$bound" ]] && continue
+                NORM_DIR="${bound%/}/"
+                if [[ "$file" == "$bound" ]] || [[ "$file" == "$NORM_DIR"* ]]; then
+                  MATCHED=1
+                  break
+                fi
+              done <<< "$BOUNDS"
+            fi
+            if (( MATCHED == 0 )); then
+              echo "::error::文件越界修改: '$file' 不在 Declared File Bounds 授权范围内！"
+              OUT_OF_BOUNDS=1
+            fi
+          done < <(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA")
+          exit "$OUT_OF_BOUNDS"
+
+      - name: Gate 3 — Refactor Test Immutability Lock (Audits Old and New Paths)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          IS_REFACTOR=false
+          CLEAN_BODY="$(perl -0777 -pe 's/<!--.*?-->//gs' <<< "$PR_BODY")"
+          if grep -qi 'refactor' <<< "$PR_LABELS"; then IS_REFACTOR=true; fi
+          if grep -Eiq '(变更类型|Change[ \t]+Type|PR[ \t]+Type)[^`\n]*`?refactor(-pure)?`?' <<< "$CLEAN_BODY"; then IS_REFACTOR=true; fi
+          if [[ "$IS_REFACTOR" == "true" ]] && ! grep -Fq '"allow-test-edit"' <<< "$PR_LABELS"; then
+            MOD_TESTS="$(git -c core.quotepath=false diff -M --diff-filter=MDR --name-status "$BASE_SHA" "$HEAD_SHA" | awk -F '\t' '
+              function is_test(p) {
+                if (p ~ /(^|\/)docs\// || p ~ /\.md$/) return 0
+                return (p ~ /(^|\/)(tests?|__tests__|e2e)\// ||
+                        p ~ /(^|\/)test_[^\/]+\.py$/ ||
+                        p ~ /_test\.(go|py|rs)$/ ||
+                        p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ ||
+                        p ~ /Tests?\.(java|kt|cs)$/)
+              }
+              is_test($2) || ($3 != "" && is_test($3)) {
+                print $1 "\t" $2 ($3 != "" ? " -> " $3 : "")
+              }
+            ')"
+            if [[ -n "$MOD_TESTS" ]]; then
+              echo "::error::重构类 PR 触发【测试只读锁】！严禁修改、删除或改名禁用既有测试文件。确需调整请人工审核后添加 allow-test-edit 标签。"
+              echo "$MOD_TESTS"
+              exit 1
+            fi
+          fi
+
+      - name: Gate 4 — Net Core Logic LOC Budget Audit (Target <=250, Cap <=400)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          if grep -Eq '"(allow-large-pr|mechanical-codemod|allow-governance-edit|release-train)"' <<< "$PR_LABELS"; then
+            exit 0
+          fi
+          NET_LOGIC_ADDED="$(git -c core.quotepath=false diff -M --numstat --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" | awk -F '\t' '
+            $1 == "-" { next }
+            {
+              p = $3
+              if (p ~ / => /) {
+                if (match(p, /\{[^}]* => [^}]*\}/)) {
+                  pre = substr(p, 1, RSTART - 1)
+                  mid = substr(p, RSTART + 1, RLENGTH - 2)
+                  suf = substr(p, RSTART + RLENGTH)
+                  sub(/^.* => /, "", mid)
+                  p = pre mid suf
+                } else {
+                  sub(/^.* => /, "", p)
+                }
+              }
+            }
+            p ~ /(\.lockb?$|(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|shrinkwrap\.yaml|go\.sum|Package\.resolved)$|\.snap$|\.generated\.|_pb2(_grpc)?\.pyi?$|\.pb\.go$|(^|\/)docs\/|\.md$)/ { next }
+            p ~ /(^|\/)(tests?|__tests__|e2e|testdata)\// { next }
+            p ~ /(^|\/)test_[^\/]+\.py$/ { next }
+            p ~ /_test\.(go|py|rs)$/ { next }
+            p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ { next }
+            p ~ /Tests?\.(java|kt|cs)$/ { next }
+            { sum += $1 }
+            END { print sum + 0 }
+          ')"
+          echo "核算核心手写业务逻辑新增行数: ${NET_LOGIC_ADDED} 行"
+          if (( NET_LOGIC_ADDED > 400 )); then
+            echo "::error::核心业务逻辑新增达 ${NET_LOGIC_ADDED} 行（超 400 行硬上限）！请用 gh stack add 拆层或由管理员添加 allow-large-pr 标签。"
+            exit 1
+          elif (( NET_LOGIC_ADDED > 250 )); then
+            echo "::warning::核心业务逻辑新增 ${NET_LOGIC_ADDED} 行（超 250 行黄金区间），仅建议在特性开关隔离的全新子域放行。"
+          fi
+
+      - name: Gate 4b — Shared Contract, Schema and IPC Modification Guard
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          CUSTOM_CONTRACT_BOUNDS=""
+          if [[ -f ".contract-paths" ]] && [[ ! -L ".contract-paths" ]]; then
+            CUSTOM_CONTRACT_BOUNDS="$(awk '
+              {
+                gsub(/\r$/, "")
+                sub(/[ \t]*#.*$/, "")
+                gsub(/^[ \t]+|[ \t]+$/, "")
+                sub(/^[-*][ \t]+/, "")
+                gsub(/^\140|\140$/, "")
+                gsub(/^[ \t]+|[ \t]+$/, "")
+                gsub(/\\/, "/")
+                sub(/^\.\//, "")
+                sub(/^\//, "")
+                sub(/\/\*\*?$/, "/")
+              }
+              $0 != "" && $0 != "." && $0 !~ /^\*+\/?$/ { print }
+            ' .contract-paths)"
+          fi
+          HIT_CONTRACTS=""
+          while IFS= read -r cfile; do
+            [[ -z "$cfile" ]] && continue
+            if awk -v p="$cfile" 'BEGIN {
+              if (p ~ /(^|\/)docs\// || p ~ /\.md$/) exit 1
+              if (p ~ /(^|\/)(tests?|__tests__|e2e|testdata)\// ||
+                  p ~ /(^|\/)test_[^\/]+\.py$/ ||
+                  p ~ /_test\.(go|py|rs)$/ ||
+                  p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ ||
+                  p ~ /Tests?\.(java|kt|cs)$/) exit 1
+              if (p ~ /(^|\/)migrations\// ||
+                  p ~ /(^|\/)alembic\/versions\// ||
+                  p ~ /(^|\/)schema\.prisma$/ ||
+                  p ~ /(^|\/)schema\.sql$/ ||
+                  p ~ /(^|\/)drizzle\/.*schema\.(ts|js)$/ ||
+                  p ~ /(^|\/)(db|database|sql)\/schema\.(sql|rb|ts|go|rs)$/ ||
+                  p ~ /\.proto$/ || p ~ /(^|\/)proto\// ||
+                  p ~ /\.(graphql|gql)$/ ||
+                  p ~ /(^|\/)(openapi|swagger)\.(ya?ml|json)$/ || p ~ /(^|\/)openapi\// ||
+                  p ~ /(^|\/)(contracts|api-contracts|shared-types|ipc-contracts)\// ||
+                  p ~ /(^|\/)src-tauri\/(capabilities|permissions)\//) exit 0
+              exit 1
+            }'; then
+              HIT_CONTRACTS="${HIT_CONTRACTS}${cfile}"$'\n'
+              continue
+            fi
+            if [[ -n "$CUSTOM_CONTRACT_BOUNDS" ]]; then
+              if awk -v p="$cfile" 'BEGIN {
+                if (p ~ /(^|\/)docs\// || p ~ /\.md$/) exit 1
+                if (p ~ /(^|\/)(tests?|__tests__|e2e|testdata)\// ||
+                    p ~ /(^|\/)test_[^\/]+\.py$/ ||
+                    p ~ /_test\.(go|py|rs)$/ ||
+                    p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ ||
+                    p ~ /Tests?\.(java|kt|cs)$/) exit 1
+                exit 0
+              }'; then
+                while IFS= read -r cb; do
+                  [[ -z "$cb" ]] && continue
+                  NORM_CB="${cb%/}/"
+                  if [[ "$cfile" == "$cb" ]] || [[ "$cfile" == "$NORM_CB"* ]]; then
+                    HIT_CONTRACTS="${HIT_CONTRACTS}${cfile}"$'\n'
+                    break
+                  fi
+                done <<< "$CUSTOM_CONTRACT_BOUNDS"
+              fi
+            fi
+          done < <(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA")
+          if [[ -n "$HIT_CONTRACTS" ]]; then
+            if ! grep -Eq '"(contract-spine|breaking-change|release-train|allow-governance-edit)"' <<< "$PR_LABELS"; then
+              echo "::error::检测到共享契约 / 数据库迁移 / IDL Schema / Tauri IPC 权限边界变更，严禁混入常规业务 PR 静默自动合入！请完成本地 contract-r1 六维契约深审并补齐序列化/Schema 黄金单测，为本 PR 添加 contract-spine（或 breaking-change）标签后使用 posture:stack-ready 交人类开发者终审拍板。"
+              printf '%s' "$HIT_CONTRACTS"
+              exit 1
+            fi
+            echo "::notice::已验证脊柱契约变更标签放行（请人类终审核对六维契约兼容性与黄金单测）："
+            printf '%s' "$HIT_CONTRACTS"
+          fi
+
+      - name: Setup Go 1.25
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Gate 5 — Project Build, Lint and Automated Tests
+        env:
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          set -euo pipefail
+          go vet ./internal/... ./cmd/...
+          go build ./...
+          go test -run=^$ ./tests/e2e/... ./tests/integration/...
+          go test -race -p 1 ./internal/... ./cmd/...

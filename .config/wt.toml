@@ -1,0 +1,14 @@
+# .config/wt.toml — Worktrunk 多 Worktree 隔离与生命周期钩子
+# 阶段 4.3 将由 Initializer Agent 自动执行 wt config approvals add --yes 完成非交互式预授权
+
+[list]
+url = "http://localhost:{{ branch | hash_port }}"
+
+[[pre-start]]
+copy_ignored = "wt step copy-ignored --require-include"
+
+[[pre-start]]
+isolate_env = "mkdir -p .wt-meta && printf 'export PORT=%s\\nexport APP_PORT=%s\\nexport COMPOSE_PROJECT_NAME=%s_%s\\n' '{{ branch | hash_port }}' '{{ branch | hash_port }}' '{{ repo | sanitize_db }}' '{{ branch | sanitize_db }}' > .wt-meta/env.sh"
+
+[pre-merge]
+verify = "go vet ./internal/... ./cmd/... && go build ./... && go test -run=^$ ./tests/e2e/... ./tests/integration/... && go test -race -p 1 ./internal/... ./cmd/..."

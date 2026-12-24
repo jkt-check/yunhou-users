@@ -1,0 +1,28 @@
+# .github/release.yml — GitHub 官方自动生成 Release Notes 分组与去噪配置
+changelog:
+  exclude:
+    labels:
+      - allow-governance-edit
+      - skip-release-notes
+      - mechanical-codemod
+    authors:
+      - dependabot
+      - dependabot[bot]
+  categories:
+    - title: "Breaking Changes"
+      labels:
+        - breaking-change
+        - contract-spine
+    - title: "New Features"
+      labels:
+        - feat
+        - enhancement
+    - title: "Bug Fixes"
+      labels:
+        - bugfix
+        - fix
+        - hotfix
+        - release-train
+    - title: "Other Improvements"
+      labels:
+        - "*"

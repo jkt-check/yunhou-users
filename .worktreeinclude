@@ -1,0 +1,6 @@
+.env
+.env.local
+.env.development.local
+.env.test.local
+keys/private.pem
+keys/public.pem

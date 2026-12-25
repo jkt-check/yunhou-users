@@ -1,6 +1,6 @@
 ---
 name: ship-release
-description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动完成自适应版本号同步、真包/DMG 挂载、四维完备性实机一图一测、最多 3 轮带异构评审的自愈修复、自适应双路径打标回流与 GitHub Release 发布。
+description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动完成自适应版本号同步、真包/DMG 挂载、四维完备性实机一图一测、最多 3 轮带独立封账评审的自愈修复、自适应双路径打标回流与 GitHub Release 发布。
 ---
 
 请针对用户指定的目标版本号 `vX.Y.Z`（若用户传 `patch` / `minor` / `major`，先读取最新正式 Tag 自动推算目标 `vX.Y.Z`；可选参数 `--freeze-main`），**全程无人值守全自动推进到底**（不设机械的人工确认停顿；仅在触发退出码 `42` 连续 3 轮自愈熔断、回流主干发生代码冲突或检测到破坏性单向门故障时停机呼叫人类）：
@@ -24,18 +24,18 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
      - **Web / 全栈应用**：以 Production 模式在 `.wt-meta/env.sh` 隔离端口 `$PORT` 启动生产产物与真实本地 DB/容器。
      - **纯 Go / API 服务**：启动编译出的生产二进制并完成健康探活；**纯 CLI / 脚本仓库**：在干净的 `mktemp -d` 沙箱目录按真实安装形态调用。
 
-4. **四维完备性「一图一测」执行与异构多模态验图**：
+4. **四维完备性「一图一测」执行与独立无状态多模态验图**：
    - 补全 `.wt-meta/release-qa/vX.Y.Z/matrix.json`（设置 `tested_sha` 为当前 `HEAD` SHA）：必须覆盖 **全部 `S01..` 黄金主链路** + **100% 映射 `scope.json` 中的每一个 `changed_prod_files`（零孤儿改动文件）**。
    - 像真实用户一样逐项实机运行并留存证据至 `.wt-meta/release-qa/vX.Y.Z/evidence/`：
      - **Tauri 2 首选（进程内零抢焦点、免 macOS TCC 录屏权限）**：通过 `isolated-test` + `tauri-plugin-wdio-webdriver` 的 W3C WebDriver 端点（或仓库内置的鉴权 Trace Proxy + `mcp-tauri-automation` / 只读日志证据 MCP）在进程内驱动真实 DOM 交互、调用 `POST /session/:id/refresh`（或重启受测实例重连同一 `isolated-home`）验证状态持久化，并调用 `GET /session/:id/screenshot`（或 `/element/:id/screenshot`）从 `WKWebView` 内存直接导出渲染 PNG 截图（全程不移动物理鼠标、不弹窗索要 macOS 录屏权限），同时汇总前端错误计数与 Rust 结构化 JSONL `app_log` / `stderr` `panic` 计数写入 `telemetry`；**未接入该插件的存量原生 macOS / 旧版 Tauri 兜底**使用 macOS 无障碍树 + 窗口级静默捕获（`osascript` + `screencapture -x -o -l <CGWindowID>` 或 `Peekaboo` CLI/MCP）；**Web 应用**优先使用 `/ce-dogfood` 或 `/ce-test-browser`；**Electron** 使用 Playwright `_electron` / CDP；**后端/CLI** 落盘真实请求响应/终端快照回执 JSON。
      - **每项 `PASS` 必须具备**：① `primary_evidence`（UI 类必为真实渲染 `.png` 截图）；② `persistence_evidence`（UI/有状态接口必须在**硬刷新页面、重启 `.app` 窗口或重查数据库后**采集独立持久化证据，严禁与主截图共用同一文件）；③ `boundary_check`（至少 1 次空值/非法输入边界验证不崩溃）；④ `telemetry` 零报错记录（`console_errors`、`uncaught_exceptions`、`unexpected_5xx`、`process_panics` 全为 `0`）。内部功能一律禁止跳过（仅真实第三方扫码/短信/硬件外设可按白名单申报 `SKIP_EXTERNAL` 并附拦截前截图与自动化契约测试）。
-   - 依次运行硬门禁与异构多模态验图：
+   - 取证与遥测采集完毕后，先优雅关闭受测 `.app` / WebDriver 会话 / 临时验证服务进程并卸载临时挂载的 `.dmg`（避免后台进程在只读盲审期间继续刷写运行时状态），再依次运行硬门禁与独立无状态多模态验图：
      `scripts/release-preflight.sh verify-evidence vX.Y.Z && scripts/release-preflight.sh judge vX.Y.Z`（若退出码为 `3` 属 CLI 瞬时限流，直接重试 `judge`）。
 
-5. **最多 3 轮带异构代码评审的自动修 Bug 自愈闭环**：
+5. **最多 3 轮带独立封账代码评审的自动修 Bug 自愈闭环**：
    - 若实机测试、`verify-evidence` 或 `judge` 发现缺陷（且未触发退出码 `42`）：
      1. 定位根因，在 `release/vX.Y.Z` 分支编写修复代码并**强制补写一条覆盖该缺陷的自动化回归测试**（若本次封版捕获了非平凡疑难缺陷需沉淀经验，须在 `git commit` 提审 `r1` 前调用 `/ce-compound mode:headless` 并执行根受保护文件防污守卫，严禁触碰 `AGENTS.md` / `CONCEPTS.md`），`git commit` 提交；
-     2. **封版修 Bug 严禁免审（遵循补测零请示收敛）**：立即运行 `scripts/local-peer-review.sh r1`（遇退出码 `1` 静默独立 commit 跑 `r2` 及收敛态 `r3`，严禁因补单测中途弹窗请示或擅自 `reset`；仅触发退出码 `42` 时停机交人类裁决）；
+     2. **封版修 Bug 严禁免审（遵循补测零请示收敛）**：确认受测应用与临时验证服务已停止后，立即运行 `scripts/local-peer-review.sh r1`（遇退出码 `1` 静默独立 commit 跑 `r2` 及收敛态 `r3`，严禁因补单测中途弹窗请示或擅自 `reset`；仅触发退出码 `42` 时停机交人类裁决）；
      3. 代码获 `APPROVED` 后，依次重跑 `init-matrix`、`record-build`（及 `verify-dmg`）重打最新真包，更新受影响项（含本次修复新增涉及的生产文件）与黄金主干的实机截图，再跑 `verify-evidence` 与 `judge`（连续满 3 轮未愈触发退出码 `42` 时，若开启过 `--freeze-main` 先执行 `gh variable delete RELEASE_FREEZE_TAG 2>/dev/null || true` 解锁主干，再立即停机保留现场）。
 
 6. **受控分支感知打标（`trunk-first` vs `adaptive`）、`.dmg` 挂包转正与发完即焚清理**：

@@ -8,7 +8,7 @@
 1. **SemVer 分层增量基线与零孤儿文件追溯（`refs/tags/` 全引用消歧）**：`docs/GOLDEN_JOURNEYS.md` 常驻 `S01..` 黄金主干必测；预发布版（`-alpha`/`-beta`/`-rc`）自动锚定上一任意有效标签为 `DIFF_BASE_TAG`（仅追溯净增量生产文件），跨多轮 RC 晋升正式版自动启用 `rc_promoted_delta`（实机增量锚定同序列最近 `-rc.N`、Release Notes 与 `Gate R2` 残桩扫描仍覆盖 `LAST_STABLE_TAG..HEAD` 全周期，亦支持 `--full-since-stable` 或 `--base-tag`），确保 `DIFF_BASE_TAG..HEAD` 零孤儿改动文件。
 2. **纵向持久化重载与边界验证**：UI 与有状态功能除主交互截图外，必须在硬刷新页面、重启 `.app` 或回读数据库后采集独立的 `persistence_evidence`，并记录至少 1 项空值/非法输入 `boundary_check`。
 3. **图像像素熵与零报错遥测**：`verify-evidence` 纯标准库校验 PNG 尺寸、压缩信息熵（拦截纯白/纯黑空壳图）、跨功能 SHA-256 去重、时间戳晚于 `record-build`，且 `console_errors / uncaught_exceptions / unexpected_5xx / process_panics` 必须全为 `0`。
-4. **异构多模态裁判终审与 3 轮自愈**：`judge` 自动调用另一模型家族看图核验；发现缺陷则在 `release/vX.Y.Z` 内补回归测试修 Bug、跑通 `local-peer-review.sh r1/r2(/r3)` 封账收敛后重打真包复测（满 3 轮未愈返回码 `42` 熔断）。
+4. **独立无状态多模态裁判终审与 3 轮自愈**：`judge` 自动拉起独立无状态多模态裁判（默认 `self` 同端子进程，可选 `cross` 异构验图）看图核验；发现缺陷则在 `release/vX.Y.Z` 内补回归测试修 Bug、跑通 `local-peer-review.sh r1/r2(/r3)` 封账收敛后重打真包复测（满 3 轮未愈返回码 `42` 熔断）。
 
 ## 三、 受控分支感知打标（`trunk-first` vs `adaptive`）与 `.dmg` 挂包转正
 - **`TAG_POLICY=trunk-first`（配有 `verify-release-ci.*` 等受控主干/维护分支 CI 校验的仓库）**：**严禁对 `release/vX.Y.Z` 直接推 Tag**；常规与预发布一律经 `release-train` PR 先合入主干（或 `release/X.Y` 维护分支）并等待受控分支 `ci.yml` push 全绿后再打 Annotated Tag。

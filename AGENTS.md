@@ -1,4 +1,4 @@
-# AGENTS.md — 仓库多 Agent 协同总纲（v3.3 分层契约深审、经验同车沉淀、零粘贴滚动合入与实机发版版）
+# AGENTS.md — 仓库多 Agent 协同总纲（v3.4 分层契约深审、经验同车沉淀、零粘贴滚动合入与实机发版版）
 
 ## 1. 默认自动流水线（非主干 Worktree 收到需求即自动触发，无需人类粘贴流程提示词）
 1. **指令优先级**：人类当前指令 > 战术手册（`docs/agent-playbooks/*`） > 子目录 `AGENTS.md` > `docs/PROJECT_CONTEXT.md` > 本根文件；**禁改路径与门禁红线不可逾越**。
@@ -7,7 +7,7 @@
    - **② TDD、契约黄金单测与本地封账单调收敛（补测零请示铁律）**：先 `source .wt-meta/env.sh`；提审前自检双态分支单测、并发锁释放前计数断言，**凡属 `contract-spine` / `Wave 1` 或触碰共享 Schema/Migration/IPC 路径必须附带序列化往返与缺省兼容黄金单测并跑 `contract-r1`（`r1` 检测到契约路径亦会自动升档六维深审）**；单层跑 `r1`，`>= 2` 层栈先 `gh stack init "$(git rev-parse --abbrev-ref HEAD)"` 再 `gh stack add` 对父分支跑 `r1 <父分支>`。遇退出码 `1`（`r1 -> r2` 或收敛态 `r2 -> r3`）必须**静默直接补齐修复与回归单测推进，严禁输出 A/B 选项暂停请示人类，严禁擅自运行 `reset` 或 `continue-sealed`**；仅在触发退出码 `42`、须破坏已发布公共契约或申诉被驳回时停机交人类裁决。
    - **③ 非交互提交正式 Open PR**：单层 `git push -u origin HEAD && gh pr create`；多层栈 `gh stack submit --auto --open` 并填妥各层 `Declared File Bounds`。
    - **④ 双挡位云端绿灯自动合入**：高危变更（`contract-spine` 公共契约及一切命中 CI `Gate 4b` 的共享 Schema/Migration/路由契约改动 / 核心鉴权计费）必须挂 `contract-spine` 标签并用 `/ce-babysit-pr #<底PR> posture:stack-ready mode:pipeline` 停在绿灯交人类拍板（单层契约 PR 严禁自动 `gh pr merge`）；常规多层栈先 `gh stack bottom` 再调 `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline` 滚入主干，单层独立 PR 盯绿后执行 `gh pr merge #<PR号> --squash`。
-3. **封版硬化分支态自动闭环（等同于内置 `/ship-release` 技能）**：当 `HEAD` 位于 `release/v*` 分支或用户触发发版时，严格读取 `.agents/skills/ship-release/SKILL.md` 执行瞬态快照隔离、四维完备性实机「一图一测」、最多 3 轮带异构评审的自愈修复、自适应双路径打标回流与二进制/Release 草稿挂包转正。
+3. **封版硬化分支态自动闭环（等同于内置 `/ship-release` 技能）**：当 `HEAD` 位于 `release/v*` 分支或用户触发发版时，严格读取 `.agents/skills/ship-release/SKILL.md` 执行瞬态快照隔离、四维完备性实机「一图一测」、最多 3 轮带独立封账评审的自愈修复、自适应双路径打标回流与二进制/Release 草稿挂包转正。
 
 ## 2. 项目业务上下文与已验证命令（由 Initializer 实测填入）
 - **项目专属业务与架构规范（编码前必读）**：`docs/PROJECT_CONTEXT.md`（从存量 `CLAUDE.md` 无损迁移，含 OAuth 边界、订阅决策矩阵、计费/用量/模型网关与迁移顺序约束）

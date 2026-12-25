@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# scripts/local-peer-review.sh — 左移分层契约深审与本地异构封账单调收敛评审引擎 (v3.3)
+# scripts/local-peer-review.sh — 左移分层契约深审与本地无状态封账单调收敛评审引擎 (v3.4)
 # 退出码契约:
 #   0  评审通过 (VERDICT: APPROVED)
 #   1  存在可自动收敛的 P0/P1 待修项 (R1->R2 或收敛态 R2->R3，严禁停机请示人类) 或前置参数/预检校验未通过
-#   2  未找到异构评审 CLI
+#   2  未找到可用评审 CLI（或 cross 模式下无合规异构 CLI）
 #   3  评审 CLI 调用异常/限流/未输出有效 VERDICT 标记（不扣减封账轮次，可直接重试）
-#   42 触发硬熔断（R2 发散/纯申诉驳回/架构契约冲突，或 R3 收口仍未通过），立即停机转交人类 30 秒拍板
+#   42 触发硬熔断（R2 发散/纯申诉驳回/架构契约冲突/R3 收口未过，或评审子进程违反只读红线擅自修改工作区/.wt-meta），立即停机交人类拍板
 
 CALLER_PWD="$PWD"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,18 +42,57 @@ if [[ "${LPR_STRICT_PATH:-0}" != "1" ]]; then
   export PATH
 fi
 
-if [[ -f ".wt-meta/env.sh" ]]; then
+if [[ -L ".wt-meta" ]] || [[ -L ".wt-meta/env.sh" ]]; then
+  echo "WARNING: 跳过符号链接环境文件 .wt-meta/env.sh（安全防逃逸策略禁止软链接）。" >&2
+elif [[ -f ".wt-meta/env.sh" ]]; then
   # shellcheck disable=SC1091
   source ".wt-meta/env.sh"
 fi
+
+ensure_safe_state_path() {
+  local sp="$1"
+  local cur="$sp"
+  [[ "$cur" != /* ]] && cur="${REPO_ROOT}/${cur#./}"
+  while [[ -n "$cur" && "$cur" != "/" && "$cur" != "." ]]; do
+    if [[ -L "$cur" ]]; then
+      echo "ERROR: 拒绝访问包含符号链接的状态路径: ${sp} (发现软链接组件: ${cur})" >&2
+      exit 1
+    fi
+    [[ "$cur" == "$REPO_ROOT" ]] && break
+    cur="$(dirname "$cur")"
+  done
+}
+
+safe_source_state_file() {
+  local sf="$1"
+  ensure_safe_state_path "$sf"
+  # shellcheck disable=SC1090
+  source "$sf"
+}
+
+ensure_safe_state_dir() {
+  local sd="$1"
+  ensure_safe_state_path "$sd"
+  if [[ -d "$sd" ]]; then
+    local sym_hit
+    sym_hit="$(find "$sd" -type l -print -quit 2>/dev/null || true)"
+    if [[ -n "$sym_hit" ]]; then
+      echo "ERROR: 拒绝访问包含符号链接的状态目录: ${sd} (发现软链接条目: ${sym_hit})" >&2
+      exit 1
+    fi
+  fi
+}
 
 CURRENT_BRANCH="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo detached)"
 FMT_STR='%s'
 BRANCH_SLUG="$(printf "$FMT_STR" "$CURRENT_BRANCH" | tr '/:@ ' '----')"
 STATE_DIR="${REPO_ROOT}/.wt-meta/peer-review/${BRANCH_SLUG}"
+SPEC_STATE_ROOT="${REPO_ROOT}/.wt-meta/peer-review/_specs"
+ensure_safe_state_dir "$STATE_DIR"
+ensure_safe_state_dir "$SPEC_STATE_ROOT"
 mkdir -p "$STATE_DIR"
 
-# Initializer Agent 在阶段 1 将下方替换为实测命令（DEFAULT_PEER_CMD 留空则走运行时异构自动配对）
+# Initializer Agent 在阶段 1 将下方替换为实测命令（DEFAULT_PEER_CMD 留空则走运行时 self/cross 与三档 effort 动态路由）
 DEFAULT_VERIFY_CMD="go vet ./internal/... ./cmd/... && go build ./... && go test -run=^$ ./tests/e2e/... ./tests/integration/... && go test -race -p 1 ./internal/... ./cmd/..."
 DEFAULT_PEER_CMD=""
 VERIFY_CMD="${LOCAL_VERIFY_CMD:-$DEFAULT_VERIFY_CMD}"
@@ -79,13 +118,25 @@ detect_trunk_ref() {
 
 detect_host_generator() {
   if [[ -n "${GENERATOR_FAMILY:-}" ]]; then
-    echo "$GENERATOR_FAMILY"
-  elif [[ -n "${CODEX_SANDBOX:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}" ]]; then
+    local gf_norm
+    gf_norm="$(printf '%s' "$GENERATOR_FAMILY" | tr '[:upper:]' '[:lower:]')"
+    case "$gf_norm" in
+      agy|antigravity)                echo "agy"; return 0 ;;
+      claude|claude-code|claude_code) echo "claude"; return 0 ;;
+      codex)                          echo "codex"; return 0 ;;
+      opencode)                       echo "opencode"; return 0 ;;
+      gemin[i])                       echo "agy"; return 0 ;;
+      *)
+        echo "WARNING: 未识别的 GENERATOR_FAMILY='${GENERATOR_FAMILY}'，继续检测宿主环境变量..." >&2
+        ;;
+    esac
+  fi
+  if [[ -n "${CODEX_SANDBOX:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}" ]]; then
     echo "codex"
   elif [[ -n "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}" ]]; then
     echo "claude"
-  elif [[ -n "${GEMINI_CLI:-}${ANTIGRAVITY_CLI:-}${ANTIGRAVITY_AGENT:-}" ]]; then
-    echo "gemini"
+  elif [[ -n "${ANTIGRAVITY_CLI:-}${ANTIGRAVITY_AGENT:-}" ]]; then
+    echo "agy"
   elif [[ -n "${OPENCODE_PID:-}${OPENCODE:-}" ]]; then
     echo "opencode"
   else
@@ -93,21 +144,842 @@ detect_host_generator() {
   fi
 }
 
+is_supported_peer_cli() {
+  case "$1" in
+    agy|claude|codex|opencode) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_supported_peer_effort() {
+  case "$1" in
+    minimal|low|medium|high|xhigh|max) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 安全加载 4 层评审配置（零 eval 注入风险；优先级: 进程环境变量 > 当前工作树 .wt-meta/reviewer.env > 主工作树 .wt-meta/reviewer.env > ${XDG_CONFIG_HOME:-$HOME/.config}/yh-workflow/reviewer.env）
+PEER_ALL_KEYS=(
+  PEER_REVIEW_MODE PEER_AGENT PEER_FOR_AGY PEER_FOR_CLAUDE PEER_FOR_CODEX PEER_FOR_OPENCODE
+  PEER_FALLBACK_ORDER PEER_STRICT PEER_EFFORT PEER_EFFORT_FAST PEER_EFFORT_STANDARD PEER_EFFORT_DEEP
+  PEER_MODEL PEER_AGY_MODEL PEER_AGY_FAST_MODEL PEER_AGY_DEEP_MODEL
+  PEER_CLAUDE_MODEL PEER_CLAUDE_FAST_MODEL PEER_CLAUDE_DEEP_MODEL
+  PEER_CODEX_MODEL PEER_CODEX_FAST_MODEL PEER_CODEX_DEEP_MODEL
+  PEER_OPENCODE_MODEL PEER_OPENCODE_FAST_MODEL PEER_OPENCODE_DEEP_MODEL PEER_OPENCODE_EFFORT_VARIANT
+)
+
+record_initial_env_peer_sources() {
+  local k is_nonempty
+  for k in "${PEER_ALL_KEYS[@]}"; do
+    is_nonempty=""
+    eval "is_nonempty=\${${k}:+x}"
+    if [[ -n "$is_nonempty" ]]; then
+      printf -v "PEER_SRC_${k}" '%s' "1"
+    fi
+  done
+}
+
+load_reviewer_config_from() {
+  local conf_path="$1"
+  local layer_id="$2"
+  local conf_dir
+  conf_dir="$(dirname "$conf_path")"
+  if [[ -L "$conf_path" ]] || [[ -L "$conf_dir" ]]; then
+    echo "WARNING: 跳过符号链接评审配置路径 ${conf_path}（安全防逃逸策略要求常规目录与常规文件，请勿使用软链接）。" >&2
+    return 0
+  fi
+  [[ -f "$conf_path" ]] || return 0
+  local parsed_lines line cfg_key cfg_val cur_src
+  parsed_lines="$(awk '
+    function trim(s) {
+      sub(/^[ \t\r]+/, "", s)
+      sub(/[ \t\r]+$/, "", s)
+      return s
+    }
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+      s = trim(raw)
+      if (s == "" || substr(s, 1, 1) == "#") next
+      if (substr(s, 1, 7) == "export " || substr(s, 1, 7) == "export\t") {
+        s = trim(substr(s, 8))
+      }
+      eq = index(s, "=")
+      if (eq <= 1) next
+      k = trim(substr(s, 1, eq - 1))
+      if (k !~ /^PEER_(REVIEW_MODE|AGENT|STRICT|FALLBACK_ORDER|FOR_(AGY|CLAUDE|CODEX|OPENCODE)|MODEL|EFFORT|EFFORT_(FAST|STANDARD|DEEP)|(AGY|CLAUDE|CODEX|OPENCODE)_(MODEL|FAST_MODEL|DEEP_MODEL)|OPENCODE_EFFORT_VARIANT)$/) {
+        next
+      }
+      v = trim(substr(s, eq + 1))
+      q1 = substr(v, 1, 1)
+      if (q1 == "\"" || q1 == "\047") {
+        endq = 0
+        for (i = 2; i <= length(v); i++) {
+          ch = substr(v, i, 1)
+          if (ch == "\\" && q1 == "\"" && i < length(v)) {
+            i++
+            continue
+          }
+          if (ch == q1) {
+            endq = i
+            break
+          }
+        }
+        if (endq == 0) next
+        rest = trim(substr(v, endq + 1))
+        if (rest != "" && substr(rest, 1, 1) != "#") next
+        v = substr(v, 2, endq - 2)
+      } else {
+        if (substr(v, 1, 1) == "#") {
+          v = ""
+        } else {
+          sub(/[ \t]+#.*$/, "", v)
+          v = trim(v)
+        }
+      }
+      if (k == "PEER_FALLBACK_ORDER") gsub(/[ \t]+/, "", v)
+      if (v ~ /[\$\140;|&<>()\\]/ || v ~ /[[:cntrl:]]/) next
+      if (v !~ /^[A-Za-z0-9_.\/:@#+,=-]*$/) next
+      print k "=" v
+    }
+  ' "$conf_path")"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    cfg_key="${line%%=*}"
+    cfg_val="${line#*=}"
+    cur_src=""
+    eval "cur_src=\${PEER_SRC_${cfg_key}:-}"
+    if [[ -z "$cur_src" ]] || [[ "$cur_src" == "$layer_id" ]]; then
+      if [[ -n "$cfg_val" ]]; then
+        printf -v "$cfg_key" '%s' "$cfg_val"
+        printf -v "PEER_SRC_${cfg_key}" '%s' "$layer_id"
+      elif [[ "$cur_src" == "$layer_id" ]]; then
+        printf -v "$cfg_key" '%s' ""
+        printf -v "PEER_SRC_${cfg_key}" '%s' ""
+      fi
+    fi
+  done <<< "$parsed_lines"
+}
+
+resolve_primary_worktree_root() {
+  { GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.quotepath=false worktree list --porcelain 2>/dev/null || true; } | awk '
+    /^worktree / && !seen { wt = substr($0, 10); seen = 1; next }
+    seen && /^bare$/ { wt = ""; exit }
+    seen && /^$/ { exit }
+    END { if (wt != "") print wt }
+  '
+}
+
+load_reviewer_config() {
+  local global_cfg_root="${XDG_CONFIG_HOME:-$HOME/.config}"
+  local primary_wt_root=""
+  load_reviewer_config_from "${REPO_ROOT}/.wt-meta/reviewer.env" "2"
+  primary_wt_root="$(resolve_primary_worktree_root || true)"
+  if [[ -n "$primary_wt_root" ]] && [[ ! -L "$primary_wt_root" ]] && [[ -d "$primary_wt_root" ]] && ! [[ "$primary_wt_root" -ef "$REPO_ROOT" ]]; then
+    load_reviewer_config_from "${primary_wt_root}/.wt-meta/reviewer.env" "3"
+  fi
+  load_reviewer_config_from "${global_cfg_root}/yh-workflow/reviewer.env" "4"
+}
+
+if [[ -z "${PEER_REVIEW_MODE:-}" ]] && [[ "${ALLOW_SELF_REVIEW:-0}" == "1" ]]; then
+  PEER_REVIEW_MODE="self"
+fi
+record_initial_env_peer_sources
+load_reviewer_config
+
+resolve_layered_nonempty_key() {
+  local layer k src val
+  for layer in 1 2 3 4; do
+    for k in "$@"; do
+      [[ -n "$k" ]] || continue
+      src=""
+      val=""
+      eval "src=\${PEER_SRC_${k}:-}"
+      if [[ "$src" == "$layer" ]]; then
+        eval "val=\${${k}:-}"
+        if [[ -n "$val" ]]; then
+          echo "$val"
+          return 0
+        fi
+      fi
+    done
+  done
+  echo ""
+  return 0
+}
+
+resolve_peer_review_mode() {
+  local raw_mode="${PEER_REVIEW_MODE:-}"
+  if [[ -z "$raw_mode" ]]; then
+    echo "self"
+    return 0
+  fi
+  case "$raw_mode" in
+    self|cross)
+      echo "$raw_mode"
+      return 0
+      ;;
+    off|none|disable|disabled|false|0)
+      echo "ERROR: PEER_REVIEW_MODE='${raw_mode}' 已明确禁用！为确保工程闭环质量，不支持关闭评审（off），仅支持 'self'（默认，同端无状态独立自审）与 'cross'（跨家族异构交叉评审）。" >&2
+      return 1
+      ;;
+    *)
+      echo "ERROR: 无效的 PEER_REVIEW_MODE='${raw_mode}'！仅支持 'self'（默认）或 'cross'。" >&2
+      return 1
+      ;;
+  esac
+}
+
+validate_reviewer_settings() {
+  resolve_peer_review_mode >/dev/null || return 1
+  local var_name var_val tok valid_fb_cnt=0
+  for var_name in PEER_AGENT PEER_FOR_AGY PEER_FOR_CLAUDE PEER_FOR_CODEX PEER_FOR_OPENCODE; do
+    var_val=""
+    eval "var_val=\${${var_name}:-}"
+    if [[ -n "$var_val" ]] && ! is_supported_peer_cli "$var_val"; then
+      echo "ERROR: ${var_name}='${var_val}' 不受支持！可用评审 CLI 仅限: agy / claude / codex / opencode。" >&2
+      return 1
+    fi
+  done
+  for var_name in PEER_EFFORT PEER_EFFORT_FAST PEER_EFFORT_STANDARD PEER_EFFORT_DEEP; do
+    var_val=""
+    eval "var_val=\${${var_name}:-}"
+    if [[ -n "$var_val" ]] && ! is_supported_peer_effort "$var_val"; then
+      echo "ERROR: ${var_name}='${var_val}' 不受支持！可用推理强度 (effort) 仅限: minimal / low / medium / high / xhigh / max。" >&2
+      return 1
+    fi
+  done
+  if [[ -n "${PEER_FALLBACK_ORDER:-}" ]]; then
+    local -a fb_check=()
+    IFS=',' read -r -a fb_check <<< "$PEER_FALLBACK_ORDER"
+    for tok in "${fb_check[@]+"${fb_check[@]}"}"; do
+      tok="${tok// /}"
+      [[ -z "$tok" ]] && continue
+      if ! is_supported_peer_cli "$tok"; then
+        echo "ERROR: PEER_FALLBACK_ORDER 包含不支持的 CLI '${tok}'（仅限 agy,claude,codex,opencode）。" >&2
+        return 1
+      fi
+      valid_fb_cnt=$(( valid_fb_cnt + 1 ))
+    done
+    if (( valid_fb_cnt == 0 )); then
+      echo "ERROR: PEER_FALLBACK_ORDER 不能为空列表（示例: claude,codex,agy,opencode）。" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+resolve_profile_raw_effort() {
+  local profile="${1:-STANDARD}"
+  local prof_key="PEER_EFFORT_STANDARD" def_eff="high" picked=""
+  case "$profile" in
+    FAST) prof_key="PEER_EFFORT_FAST"; def_eff="medium" ;;
+    DEEP) prof_key="PEER_EFFORT_DEEP"; def_eff="xhigh" ;;
+  esac
+  picked="$(resolve_layered_nonempty_key "$prof_key" "PEER_EFFORT")"
+  echo "${picked:-$def_eff}"
+}
+
+map_effort_for_cli() {
+  local cli="$1"
+  local raw_eff="$2"
+  case "$cli" in
+    agy|claude)
+      [[ "$raw_eff" == "minimal" ]] && echo "low" || echo "$raw_eff"
+      ;;
+    codex)
+      [[ "$raw_eff" == "max" ]] && echo "xhigh" || echo "$raw_eff"
+      ;;
+    opencode)
+      case "$raw_eff" in
+        minimal) echo "low" ;;
+        xhigh)   echo "high" ;;
+        *)       echo "$raw_eff" ;;
+      esac
+      ;;
+    *)
+      echo "$raw_eff"
+      ;;
+  esac
+}
+
+resolve_model_for_cli() {
+  local cli="$1"
+  local profile="${2:-STANDARD}"
+  local cli_upper="" prof_key=""
+  case "$cli" in
+    agy)      cli_upper="AGY" ;;
+    claude)   cli_upper="CLAUDE" ;;
+    codex)    cli_upper="CODEX" ;;
+    opencode) cli_upper="OPENCODE" ;;
+    *)        echo ""; return 0 ;;
+  esac
+  if [[ "$profile" == "FAST" ]]; then
+    prof_key="PEER_${cli_upper}_FAST_MODEL"
+  elif [[ "$profile" == "DEEP" ]]; then
+    prof_key="PEER_${cli_upper}_DEEP_MODEL"
+  fi
+  if [[ -n "$prof_key" ]]; then
+    resolve_layered_nonempty_key "$prof_key" "PEER_${cli_upper}_MODEL" "PEER_MODEL"
+  else
+    resolve_layered_nonempty_key "PEER_${cli_upper}_MODEL" "PEER_MODEL"
+  fi
+}
+
+format_effective_effort_for_banner() {
+  local cli="$1"
+  local mdl="$2"
+  local eff="$3"
+  case "$cli" in
+    agy)
+      if [[ -n "$mdl" ]] && ! agy_supports_effort_flag "$mdl"; then
+        echo "model-baked"
+      else
+        echo "$eff"
+      fi
+      ;;
+    opencode)
+      if [[ -z "$mdl" || "$mdl" == *"#"* || "${PEER_OPENCODE_EFFORT_VARIANT:-1}" == "0" ]]; then
+        echo "cli-default"
+      else
+        echo "$eff"
+      fi
+      ;;
+    *)
+      echo "$eff"
+      ;;
+  esac
+}
+
+infer_model_vendor_family() {
+  local m
+  m="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$m" in
+    "") echo "unknown" ;;
+    *anthropic*|*claude*|*opus*|*sonnet*|*haiku*|*fable*) echo "anthropic" ;;
+    *openai*|*gpt*|*codex*|*chatgpt*|o[1-9]*|*[/.:]o[1-9]*) echo "openai" ;;
+    *gemin[i]*|*gemma*|google/*|*/google/*) echo "google" ;;
+    *deepseek*) echo "deepseek" ;;
+    *qwen*|*qwq*) echo "qwen" ;;
+    *zhipu*|*chatglm*|glm*|*[/.:-]glm*) echo "glm" ;;
+    *moonshot*|*kimi*) echo "moonshot" ;;
+    *xai*|*grok*) echo "xai" ;;
+    *llama*|meta/*|*/meta/*|*meta.llama*) echo "meta" ;;
+    *mistral*|*codestral*|*pixtral*|*ministral*) echo "mistral" ;;
+    *) echo "unknown" ;;
+  esac
+}
+
+detect_host_vendor_family() {
+  local host_cli="$1"
+  if [[ -n "${GENERATOR_MODEL:-}" ]]; then
+    infer_model_vendor_family "$GENERATOR_MODEL"
+    return 0
+  fi
+  local gf_lc
+  gf_lc="$(printf '%s' "${GENERATOR_FAMILY:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$gf_lc" in
+    gemin[i]|google) echo "google"; return 0 ;;
+  esac
+  case "$host_cli" in
+    claude) echo "anthropic" ;;
+    codex)  echo "openai" ;;
+    *)      echo "unknown" ;;
+  esac
+}
+
+resolve_cli_vendor_family() {
+  local cli="$1"
+  local profile="${2:-STANDARD}"
+  local mdl
+  mdl="$(resolve_model_for_cli "$cli" "$profile")"
+  if [[ -n "$mdl" ]]; then
+    infer_model_vendor_family "$mdl"
+    return 0
+  fi
+  case "$cli" in
+    claude) echo "anthropic" ;;
+    codex)  echo "openai" ;;
+    *)      echo "unknown" ;;
+  esac
+}
+
+extract_inline_cmd_model() {
+  local raw_cmd="$1"
+  local prev_flag="" tok
+  for tok in $raw_cmd; do
+    tok="${tok#\"}"
+    tok="${tok%\"}"
+    tok="${tok#\'}"
+    tok="${tok%\'}"
+    if [[ -n "$prev_flag" ]]; then
+      echo "$tok"
+      return 0
+    fi
+    case "$tok" in
+      --model|-m) prev_flag="1" ;;
+      --model=*)  tok="${tok#--model=}"; tok="${tok#\"}"; tok="${tok%\"}"; tok="${tok#\'}"; tok="${tok%\'}"; echo "$tok"; return 0 ;;
+      -m=*)       tok="${tok#-m=}"; tok="${tok#\"}"; tok="${tok%\"}"; tok="${tok#\'}"; tok="${tok%\'}"; echo "$tok"; return 0 ;;
+    esac
+  done
+  echo ""
+}
+
+snapshot_worktree_fingerprint() {
+  local allowed_out="${1:-}"
+  local -a safe_git=(git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false)
+  local -a raw_git=(git -c core.fsmonitor=false -c core.quotepath=false)
+  local grel gp gcommon gcommon_hooks ghooks ghooks_cfg hslot htag hdir hmode cfg_entry cfg_key cfg_esc wti_line wti_p rcfg_primary rcfg_global_root rcfg_dir rcfg_path
+  {
+    GIT_CONFIG_NOSYSTEM=1 "${safe_git[@]}" rev-parse HEAD 2>/dev/null || echo "NO_HEAD"
+    { GIT_CONFIG_NOSYSTEM=1 "${safe_git[@]}" status --porcelain --untracked-files=normal 2>/dev/null || true; } | awk 'substr($0, 4) !~ /^\.wt-meta(\/|$)/ {print}'
+    { GIT_CONFIG_NOSYSTEM=1 "${safe_git[@]}" diff --binary --no-ext-diff --no-textconv 2>/dev/null || true; } | cksum
+    { GIT_CONFIG_NOSYSTEM=1 "${safe_git[@]}" diff --cached --binary --no-ext-diff --no-textconv 2>/dev/null || true; } | cksum
+    gp="$(GIT_CONFIG_NOSYSTEM=1 "${raw_git[@]}" rev-parse --git-path config 2>/dev/null || true)"
+    if [[ -n "$gp" ]]; then
+      if [[ -L "$gp" ]]; then
+        printf 'GL:config->%s\n' "$(readlink "$gp" 2>/dev/null || true)"
+      elif [[ -f "$gp" ]]; then
+        if GIT_CONFIG_NOSYSTEM=1 "${raw_git[@]}" config --file "$gp" --null --list >/dev/null 2>&1; then
+          printf 'GCFG:'
+          {
+            { GIT_CONFIG_NOSYSTEM=1 "${raw_git[@]}" config --file "$gp" --null --list 2>/dev/null || true; } | while IFS= read -r -d '' cfg_entry; do
+              cfg_key="${cfg_entry%%$'\n'*}"
+              case "$cfg_key" in
+                branch.*|remote.*.gh-resolved|worktrunk.*) continue ;;
+              esac
+              cfg_esc="${cfg_entry//\\/\\\\}"
+              cfg_esc="${cfg_esc//$'\n'/\\n}"
+              cfg_esc="${cfg_esc//$'\r'/\\r}"
+              printf 'GC:%s\n' "$cfg_esc"
+            done || true
+          } | cksum
+        else
+          printf 'GCFG_ERR:'
+          cksum "$gp" 2>/dev/null || printf 'GUNREADABLE:config\n'
+        fi
+      fi
+    fi
+    for grel in config.worktree HEAD info/attributes info/exclude; do
+      gp="$(GIT_CONFIG_NOSYSTEM=1 "${raw_git[@]}" rev-parse --git-path "$grel" 2>/dev/null || true)"
+      [[ -n "$gp" ]] || continue
+      if [[ -L "$gp" ]]; then
+        printf 'GL:%s->%s\n' "$grel" "$(readlink "$gp" 2>/dev/null || true)"
+      elif [[ -f "$gp" ]]; then
+        cksum "$gp" 2>/dev/null || printf 'GUNREADABLE:%s\n' "$grel"
+      fi
+    done
+    gcommon="$(GIT_CONFIG_NOSYSTEM=1 "${raw_git[@]}" rev-parse --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$gcommon" && "$gcommon" != /* ]]; then
+      gcommon="${REPO_ROOT}/${gcommon}"
+    fi
+    gcommon_hooks="${gcommon:+${gcommon%/}/hooks}"
+    ghooks_cfg="$(GIT_CONFIG_NOSYSTEM=1 "${raw_git[@]}" config --get core.hooksPath 2>/dev/null || true)"
+    ghooks=""
+    if [[ -n "$ghooks_cfg" ]]; then
+      ghooks="$(GIT_CONFIG_NOSYSTEM=1 "${raw_git[@]}" config --path --get core.hooksPath 2>/dev/null || printf '%s' "$ghooks_cfg")"
+      if [[ -n "$ghooks" && "$ghooks" != /* ]]; then
+        ghooks="${REPO_ROOT}/${ghooks}"
+      fi
+    fi
+    printf 'GHCFG:%s\n' "$ghooks_cfg"
+    for hslot in "DEFAULT:${gcommon_hooks}" "ACTIVE:${ghooks}"; do
+      htag="${hslot%%:*}"
+      hdir="${hslot#*:}"
+      [[ -n "$hdir" ]] || continue
+      if [[ "$htag" == "ACTIVE" && -n "$gcommon_hooks" ]]; then
+        if [[ "$hdir" == "$gcommon_hooks" ]] || { [[ ! -L "$hdir" && ! -L "$gcommon_hooks" && -e "$hdir" && -e "$gcommon_hooks" && "$hdir" -ef "$gcommon_hooks" ]]; }; then
+          continue
+        fi
+      fi
+      if [[ -L "$hdir" ]]; then
+        printf 'GHL:%s->%s\n' "$htag" "$(readlink "$hdir" 2>/dev/null || true)"
+      elif [[ -d "$hdir" ]]; then
+        {
+          { find "$hdir" -maxdepth 3 \( -type f -o -type l -o -type d \) -print0 2>/dev/null || true; } | while IFS= read -r -d '' hf; do
+            if [[ -L "$hf" ]]; then
+              printf 'HL:%s:%s->%s\n' "$htag" "${hf#"$hdir"}" "$(readlink "$hf" 2>/dev/null || true)"
+            elif [[ -d "$hf" ]]; then
+              printf 'HD:%s:%s\n' "$htag" "${hf#"$hdir"}"
+            else
+              [[ -x "$hf" ]] && hmode="x" || hmode="-"
+              printf 'HF:%s:%s:%s:' "$htag" "$hmode" "${hf#"$hdir"}"
+              cksum "$hf" 2>/dev/null || printf 'HUNREADABLE\n'
+            fi
+          done || true
+        } | LC_ALL=C sort
+      elif [[ -e "$hdir" ]]; then
+        printf 'GHE:%s\n' "$htag"
+      fi
+    done
+    {
+      { GIT_CONFIG_NOSYSTEM=1 "${safe_git[@]}" ls-files -o --exclude-standard -z 2>/dev/null || true; } | while IFS= read -r -d '' uf; do
+        if [[ -L "$uf" ]]; then
+          printf 'L:%s->%s\n' "$uf" "$(readlink "$uf" 2>/dev/null || true)"
+          continue
+        fi
+        [[ -n "$allowed_out" && "$uf" -ef "$allowed_out" ]] && continue
+        if [[ -f "$uf" ]]; then
+          cksum "$uf" 2>/dev/null || printf 'UNREADABLE:%s\n' "$uf"
+        fi
+      done || true
+    } | LC_ALL=C sort
+    {
+      { GIT_CONFIG_NOSYSTEM=1 "${safe_git[@]}" ls-files -o -i --exclude-standard --directory -z 2>/dev/null || true; } | while IFS= read -r -d '' igf; do
+        case "$igf" in
+          .wt-meta|.wt-meta/*) continue ;;
+        esac
+        if [[ -L "${igf%/}" ]]; then
+          printf 'IL:%s->%s\n' "$igf" "$(readlink "${igf%/}" 2>/dev/null || true)"
+        elif [[ -f "$igf" ]]; then
+          [[ -n "$allowed_out" && "$igf" -ef "$allowed_out" ]] && continue
+          cksum "$igf" 2>/dev/null || printf 'IUNREADABLE:%s\n' "$igf"
+        else
+          printf 'ID:%s\n' "$igf"
+        fi
+      done || true
+    } | LC_ALL=C sort
+    if [[ -f "${REPO_ROOT}/.worktreeinclude" && ! -L "${REPO_ROOT}/.worktreeinclude" ]]; then
+      while IFS= read -r wti_line || [[ -n "$wti_line" ]]; do
+        wti_line="${wti_line%$'\r'}"
+        [[ -z "$wti_line" || "$wti_line" == "#"* || "$wti_line" == *".."* ]] && continue
+        wti_p="${REPO_ROOT}/${wti_line}"
+        if [[ -L "$wti_p" ]]; then
+          printf 'WL:%s->%s\n' "$wti_line" "$(readlink "$wti_p" 2>/dev/null || true)"
+        elif [[ -f "$wti_p" ]]; then
+          [[ -n "$allowed_out" && "$wti_p" -ef "$allowed_out" ]] && continue
+          cksum "$wti_p" 2>/dev/null || printf 'WUNREADABLE:%s\n' "$wti_line"
+        fi
+      done < "${REPO_ROOT}/.worktreeinclude"
+    fi
+    if [[ -L "${REPO_ROOT}/.wt-meta" ]]; then
+      printf 'L:.wt-meta->%s\n' "$(readlink "${REPO_ROOT}/.wt-meta" 2>/dev/null || true)"
+    elif [[ -d "${REPO_ROOT}/.wt-meta" ]]; then
+      {
+        { find "${REPO_ROOT}/.wt-meta" \( -path '*/.wt-meta/release-qa/*/isolated-home' -o -path '*/.wt-meta/release-qa/*/staged-app' \) -prune -o \( -type f -o -type l -o -type d \) -print0 2>/dev/null || true; } | while IFS= read -r -d '' mf; do
+          if [[ -L "$mf" ]]; then
+            printf 'L:%s->%s\n' "$mf" "$(readlink "$mf" 2>/dev/null || true)"
+            continue
+          fi
+          if [[ -d "$mf" ]]; then
+            printf 'D:%s\n' "$mf"
+            continue
+          fi
+          [[ -n "$allowed_out" && "$mf" -ef "$allowed_out" ]] && continue
+          cksum "$mf" 2>/dev/null || printf 'UNREADABLE:%s\n' "$mf"
+        done || true
+      } | LC_ALL=C sort
+    fi
+    rcfg_primary="$(resolve_primary_worktree_root || true)"
+    if [[ -n "$rcfg_primary" ]]; then
+      if [[ -L "$rcfg_primary" ]]; then
+        printf 'RCFG_PROOTL:%s\n' "$(readlink "$rcfg_primary" 2>/dev/null || true)"
+      elif [[ -d "$rcfg_primary" ]] && ! [[ "$rcfg_primary" -ef "$REPO_ROOT" ]]; then
+        rcfg_dir="${rcfg_primary}/.wt-meta"
+        rcfg_path="${rcfg_dir}/reviewer.env"
+        if [[ -L "$rcfg_dir" ]]; then
+          printf 'RCFG_DIRL:L3->%s\n' "$(readlink "$rcfg_dir" 2>/dev/null || true)"
+        elif [[ -L "$rcfg_path" ]]; then
+          printf 'RCFG_FILEL:L3->%s\n' "$(readlink "$rcfg_path" 2>/dev/null || true)"
+        elif [[ -f "$rcfg_path" ]]; then
+          printf 'RCFG_F:L3:'
+          cksum "$rcfg_path" 2>/dev/null || printf 'RCFG_UNREADABLE\n'
+        elif [[ -e "$rcfg_path" ]]; then
+          printf 'RCFG_OTHER:L3\n'
+        else
+          printf 'RCFG_ABSENT:L3\n'
+        fi
+      fi
+    fi
+    rcfg_global_root="${XDG_CONFIG_HOME:-$HOME/.config}"
+    rcfg_dir="${rcfg_global_root}/yh-workflow"
+    rcfg_path="${rcfg_dir}/reviewer.env"
+    if [[ -L "$rcfg_global_root" ]]; then
+      printf 'RCFG_GROOTL:%s\n' "$(readlink "$rcfg_global_root" 2>/dev/null || true)"
+    fi
+    if [[ -L "$rcfg_dir" ]]; then
+      printf 'RCFG_DIRL:L4->%s\n' "$(readlink "$rcfg_dir" 2>/dev/null || true)"
+    elif [[ -L "$rcfg_path" ]]; then
+      printf 'RCFG_FILEL:L4->%s\n' "$(readlink "$rcfg_path" 2>/dev/null || true)"
+    elif [[ -f "$rcfg_path" ]]; then
+      printf 'RCFG_F:L4:'
+      cksum "$rcfg_path" 2>/dev/null || printf 'RCFG_UNREADABLE\n'
+    elif [[ -e "$rcfg_path" ]]; then
+      printf 'RCFG_OTHER:L4\n'
+    else
+      printf 'RCFG_ABSENT:L4\n'
+    fi
+  } | cksum | awk '{print $1 ":" $2}'
+}
+
+select_peer_cli_candidate() {
+  local mode="$1"
+  local host_gen="$2"
+  local non_fatal="${3:-0}"
+  local profile="${4:-STANDARD}"
+  local strict="${PEER_STRICT:-0}"
+  local order_csv="${PEER_FALLBACK_ORDER:-claude,codex,agy,opencode}"
+  local pref="" host_upper="" cand host_vendor cand_vendor cand_mdl
+  local -a fb_arr=()
+  IFS=',' read -r -a fb_arr <<< "$order_csv"
+
+  if [[ "$mode" == "self" ]]; then
+    if [[ -n "${PEER_AGENT:-}" ]]; then
+      if command -v "$PEER_AGENT" >/dev/null 2>&1; then
+        echo "$PEER_AGENT"
+        return 0
+      elif [[ "$strict" == "1" ]]; then
+        [[ "$non_fatal" == "1" ]] && { echo "none-in-PATH"; return 0; }
+        echo "ERROR: PEER_STRICT=1 且显式指定的 PEER_AGENT='${PEER_AGENT}' 未在 PATH 中安装！" >&2
+        return 2
+      else
+        [[ "$non_fatal" != "1" ]] && echo "WARNING: 指定的 PEER_AGENT='${PEER_AGENT}' 未安装，按 PEER_FALLBACK_ORDER 自动回退..." >&2
+      fi
+    elif is_supported_peer_cli "$host_gen" && command -v "$host_gen" >/dev/null 2>&1; then
+      echo "$host_gen"
+      return 0
+    fi
+
+    for cand in "${fb_arr[@]+"${fb_arr[@]}"}"; do
+      cand="${cand// /}"
+      [[ -z "$cand" ]] && continue
+      if command -v "$cand" >/dev/null 2>&1; then
+        echo "$cand"
+        return 0
+      fi
+    done
+
+    [[ "$non_fatal" == "1" ]] && { echo "none-in-PATH"; return 0; }
+    echo "ERROR: 未在 PATH 中找到任何可用评审 CLI（支持: agy / claude / codex / opencode）！请至少安装其中一个客户端或显式设置 PEER_REVIEW_CMD。" >&2
+    return 2
+  fi
+
+  # mode == "cross"（严格跨模型家族异构交叉评审: Generator != Reviewer）
+  host_vendor="$(detect_host_vendor_family "$host_gen")"
+  local layered_agent=""
+  layered_agent="$(resolve_layered_nonempty_key "PEER_AGENT")"
+  if [[ "$host_gen" == "unknown" ]] && [[ -z "$layered_agent" ]]; then
+    [[ "$non_fatal" == "1" ]] && { echo "unknown-host-require-PEER_AGENT"; return 0; }
+    echo "ERROR: PEER_REVIEW_MODE=cross 要求异构交叉评审 (Generator != Reviewer)，但当前终端未暴露宿主环境变量 (host=unknown)，无法自动证明异构性！请显式设置异构的 PEER_AGENT / PEER_REVIEW_CMD（或 GENERATOR_FAMILY），或切换为 PEER_REVIEW_MODE=self。" >&2
+    return 2
+  fi
+
+  case "$host_gen" in
+    agy)      host_upper="AGY" ;;
+    claude)   host_upper="CLAUDE" ;;
+    codex)    host_upper="CODEX" ;;
+    opencode) host_upper="OPENCODE" ;;
+  esac
+  if [[ -n "$host_upper" ]]; then
+    pref="$(resolve_layered_nonempty_key "PEER_FOR_${host_upper}" "PEER_AGENT")"
+  else
+    pref="$layered_agent"
+  fi
+  if [[ -n "$pref" ]] && [[ "$host_gen" != "unknown" ]] && [[ "$pref" == "$host_gen" ]]; then
+    [[ "$non_fatal" == "1" ]] && { echo "conflict-same-as-host(${pref})"; return 0; }
+    echo "ERROR: PEER_REVIEW_MODE=cross 要求异构交叉评审 (Generator != Reviewer)，但首选 CLI '${pref}' 与当前编码宿主 (${host_gen}) 同源！请改配异构 CLI 或切换为 PEER_REVIEW_MODE=self。" >&2
+    return 2
+  fi
+
+  if [[ -n "$pref" ]]; then
+    cand_vendor="$(resolve_cli_vendor_family "$pref" "$profile")"
+    cand_mdl="$(resolve_model_for_cli "$pref" "$profile")"
+    if [[ "$host_vendor" != "unknown" ]] && [[ "$cand_vendor" != "unknown" ]] && [[ "$host_vendor" == "$cand_vendor" ]]; then
+      [[ "$non_fatal" == "1" ]] && { echo "conflict-same-vendor-family(${pref}:${cand_vendor})"; return 0; }
+      echo "ERROR: PEER_REVIEW_MODE=cross 要求跨模型家族异构评审，但 ${pref} 当前模型 (${cand_mdl:-cli-default}, family=${cand_vendor}) 与宿主 (${host_gen}, family=${host_vendor}) 同属一个模型家族！" >&2
+      return 2
+    fi
+    if command -v "$pref" >/dev/null 2>&1; then
+      echo "$pref"
+      return 0
+    elif [[ "$strict" == "1" ]] || [[ "$host_gen" == "unknown" ]] || [[ "$host_vendor" == "unknown" ]]; then
+      [[ "$non_fatal" == "1" ]] && { echo "none-in-PATH"; return 0; }
+      echo "ERROR: 指定的异构评审 CLI '${pref}' 未在 PATH 中安装（PEER_STRICT=${strict}, host=${host_gen}），禁止回退至未经异构证明的 CLI！" >&2
+      return 2
+    else
+      [[ "$non_fatal" != "1" ]] && echo "WARNING: 首选异构评审 CLI '${pref}' 未安装，按 PEER_FALLBACK_ORDER 继续寻找异构引擎..." >&2
+    fi
+  fi
+
+  if [[ "$host_gen" == "unknown" ]] || [[ "$host_vendor" == "unknown" ]]; then
+    [[ "$non_fatal" == "1" ]] && { echo "unknown-host-vendor-require-PEER_FOR"; return 0; }
+    echo "ERROR: PEER_REVIEW_MODE=cross 下当前宿主 (${host_gen}, vendor=${host_vendor}) 为多模型客户端或未知宿主，无法在自动回退列表中证明跨模型家族异构性！请显式设置 PEER_FOR_AGY / PEER_FOR_OPENCODE / PEER_AGENT（或 GENERATOR_MODEL），或切换为 PEER_REVIEW_MODE=self。" >&2
+    return 2
+  fi
+
+  for cand in "${fb_arr[@]+"${fb_arr[@]}"}"; do
+    cand="${cand// /}"
+    [[ -z "$cand" ]] && continue
+    [[ "$cand" == "$host_gen" ]] && continue
+    cand_vendor="$(resolve_cli_vendor_family "$cand" "$profile")"
+    [[ "$cand_vendor" == "unknown" ]] && continue
+    [[ "$cand_vendor" == "$host_vendor" ]] && continue
+    if command -v "$cand" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+
+  [[ "$non_fatal" == "1" ]] && { echo "none-heterogeneous-in-PATH"; return 0; }
+  echo "ERROR: PEER_REVIEW_MODE=cross 下未找到与当前宿主 (${host_gen}, family=${host_vendor}) 跨模型家族异构的已安装评审 CLI！请安装/配置另一家族模型或切换为 PEER_REVIEW_MODE=self。" >&2
+  return 2
+}
+
+agy_supports_effort_flag() {
+  local mdl="${1:-}"
+  case "$mdl" in
+    *-none|*-minimal|*-low|*-medium|*-high|*-xhigh|*-max|*orchestrator*)
+      return 1
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+run_agy_with_effort_guard() {
+  local mdl="$1"
+  local eff="$2"
+  local print_body="$3"
+  shift 3
+  local -a base_args=("$@")
+  if ! agy_supports_effort_flag "$mdl" || [[ -z "$eff" ]]; then
+    agy "${base_args[@]}" --print="$print_body" </dev/null
+    return $?
+  fi
+  local err_tmp rc=0
+  err_tmp="$(mktemp "${TMPDIR:-/tmp}/yh-agy-err.XXXXXX")"
+  agy "${base_args[@]}" --effort "$eff" --print="$print_body" </dev/null 2>"$err_tmp" || rc=$?
+  if (( rc != 0 )) && grep -Eiq -e 'invalid model selection|--effort.*(not supported|invalid|unknown|allowed choices)|(unknown|invalid|unsupported).*--effort' "$err_tmp" 2>/dev/null; then
+    if [[ "$eff" == "xhigh" || "$eff" == "max" ]]; then
+      rc=0
+      : > "$err_tmp"
+      agy "${base_args[@]}" --effort "high" --print="$print_body" </dev/null 2>"$err_tmp" || rc=$?
+    fi
+    if (( rc != 0 )) && grep -Eiq -e 'invalid model selection|--effort.*(not supported|invalid|unknown|allowed choices)|(unknown|invalid|unsupported).*--effort' "$err_tmp" 2>/dev/null; then
+      rm -f "$err_tmp"
+      agy "${base_args[@]}" --print="$print_body" </dev/null
+      return $?
+    fi
+  fi
+  [[ -s "$err_tmp" ]] && cat "$err_tmp" >&2
+  rm -f "$err_tmp"
+  return "$rc"
+}
+
+run_claude_with_effort_guard() {
+  local eff="$1"
+  local prompt_file="$2"
+  local instruction="$3"
+  shift 3
+  local -a base_args=("$@")
+  if [[ -z "$eff" ]]; then
+    env -u CLAUDECODE -u CLAUDE_CODE_EFFORT_LEVEL claude "${base_args[@]}" -- "$instruction" < "$prompt_file"
+    return $?
+  fi
+  local err_tmp rc=0
+  err_tmp="$(mktemp "${TMPDIR:-/tmp}/yh-claude-err.XXXXXX")"
+  env -u CLAUDECODE -u CLAUDE_CODE_EFFORT_LEVEL claude "${base_args[@]}" --effort "$eff" -- "$instruction" < "$prompt_file" 2>"$err_tmp" || rc=$?
+  if (( rc != 0 )) && grep -Eiq -e '--effort.*(not supported|invalid|unknown|allowed choices)|(unknown|invalid|unsupported).*--effort' "$err_tmp" 2>/dev/null; then
+    if [[ "$eff" == "xhigh" || "$eff" == "max" ]]; then
+      rc=0
+      : > "$err_tmp"
+      env -u CLAUDECODE -u CLAUDE_CODE_EFFORT_LEVEL claude "${base_args[@]}" --effort "high" -- "$instruction" < "$prompt_file" 2>"$err_tmp" || rc=$?
+    fi
+    if (( rc != 0 )) && grep -Eiq -e '--effort.*(not supported|invalid|unknown|allowed choices)|(unknown|invalid|unsupported).*--effort' "$err_tmp" 2>/dev/null; then
+      rm -f "$err_tmp"
+      env -u CLAUDECODE -u CLAUDE_CODE_EFFORT_LEVEL claude "${base_args[@]}" -- "$instruction" < "$prompt_file"
+      return $?
+    fi
+  fi
+  [[ -s "$err_tmp" ]] && cat "$err_tmp" >&2
+  rm -f "$err_tmp"
+  return "$rc"
+}
+
+run_codex_with_effort_guard() {
+  local eff="$1"
+  local prompt_file="$2"
+  shift 2
+  local -a base_args=("$@")
+  if [[ -z "$eff" ]]; then
+    codex exec "${base_args[@]}" -- - < "$prompt_file"
+    return $?
+  fi
+  local err_tmp rc=0
+  err_tmp="$(mktemp "${TMPDIR:-/tmp}/yh-codex-err.XXXXXX")"
+  codex exec "${base_args[@]}" -c "model_reasoning_effort=\"${eff}\"" -- - < "$prompt_file" 2>"$err_tmp" || rc=$?
+  if (( rc != 0 )) && grep -Eiq -e 'model_reasoning_effort|reasoning[._-]effort|(unsupported|invalid|unknown)[[:space:]]+(value|variant|effort)|unknown variant' "$err_tmp" 2>/dev/null; then
+    if [[ "$eff" == "xhigh" || "$eff" == "max" ]]; then
+      rc=0
+      : > "$err_tmp"
+      codex exec "${base_args[@]}" -c 'model_reasoning_effort="high"' -- - < "$prompt_file" 2>"$err_tmp" || rc=$?
+    fi
+    if (( rc != 0 )) && grep -Eiq -e 'model_reasoning_effort|reasoning[._-]effort|(unsupported|invalid|unknown)[[:space:]]+(value|variant|effort)|unknown variant' "$err_tmp" 2>/dev/null; then
+      rm -f "$err_tmp"
+      codex exec "${base_args[@]}" -- - < "$prompt_file"
+      return $?
+    fi
+  fi
+  [[ -s "$err_tmp" ]] && cat "$err_tmp" >&2
+  rm -f "$err_tmp"
+  return "$rc"
+}
+
 invoke_cli_family() {
   local family="$1"
   local prompt_file="$2"
+  local resolved_model="${3:-}"
+  local mapped_effort="${4:-high}"
+  local help_out
   case "$family" in
-    codex)
-      codex exec --ephemeral --sandbox read-only - < "$prompt_file"
+    agy)
+      local prompt_dir prompt_bytes agy_print_arg
+      prompt_dir="$(cd "$(dirname "$prompt_file")" && pwd)"
+      local -a agy_args=(--sandbox --disable-slash-commands --add-dir "$REPO_ROOT")
+      if [[ "$prompt_dir" != "$REPO_ROOT" && "$prompt_dir" != "$REPO_ROOT/"* ]]; then
+        agy_args+=(--add-dir "$prompt_dir")
+      fi
+      [[ -n "$resolved_model" ]] && agy_args+=(--model "$resolved_model")
+      prompt_bytes="$(wc -c < "$prompt_file" | tr -d '[:space:]')"
+      if [[ "${prompt_bytes:-0}" =~ ^[0-9]+$ ]] && (( prompt_bytes <= 100000 )); then
+        agy_print_arg="$(cat "$prompt_file")"
+      else
+        agy_print_arg="你是独立无状态只读评审员（严禁修改任何文件）。请使用只读文件工具完整读取本地评审输入文件 ${prompt_file} 的全部内容（含文件末尾格式要求，严禁遗漏），严格按其中的评审红线完成审查，并在最后一行单独输出 VERDICT: APPROVED 或 VERDICT: CHANGES_REQUESTED。"
+      fi
+      run_agy_with_effort_guard "$resolved_model" "$mapped_effort" "$agy_print_arg" "${agy_args[@]}"
       ;;
     claude)
-      env -u CLAUDECODE claude -p "请严格按标准输入中的评审规范与 Diff 执行只读代码审查，最后一行输出 VERDICT。" < "$prompt_file"
+      local -a claude_args=(-p)
+      [[ -n "$resolved_model" ]] && claude_args+=(--model "$resolved_model")
+      help_out="$(env -u CLAUDECODE -u CLAUDE_CODE_EFFORT_LEVEL claude --help 2>&1 || true)"
+      [[ "$help_out" == *"--no-session-persistence"* ]] && claude_args+=(--no-session-persistence)
+      [[ "$help_out" == *"--disable-slash-commands"* ]] && claude_args+=(--disable-slash-commands)
+      [[ "$help_out" == *"--permission-mode"* ]] && claude_args+=(--permission-mode plan)
+      [[ "$help_out" == *"--tools"* ]] && claude_args+=(--tools "Read,Glob,Grep")
+      [[ "$help_out" == *"--allowedTools"* ]] && claude_args+=(--allowedTools "Read,Glob,Grep")
+      [[ "$help_out" == *"--disallowedTools"* ]] && claude_args+=(--disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch")
+      local claude_eff=""
+      [[ -n "$mapped_effort" && "$help_out" == *"--effort"* ]] && claude_eff="$mapped_effort"
+      run_claude_with_effort_guard "$claude_eff" "$prompt_file" "请严格按标准输入中的评审规范与 Diff 执行独立无状态只读代码审查，最后一行单独输出 VERDICT。" "${claude_args[@]}"
       ;;
-    gemini)
-      gemini -p "请严格按标准输入中的评审规范与 Diff 执行只读代码审查，最后一行输出 VERDICT。" < "$prompt_file"
+    codex)
+      local -a codex_args=(--ephemeral --sandbox read-only)
+      [[ -n "$resolved_model" ]] && codex_args+=(-m "$resolved_model")
+      run_codex_with_effort_guard "$mapped_effort" "$prompt_file" "${codex_args[@]}"
       ;;
     opencode)
-      opencode run --archived --file "$prompt_file" "请严格读取附件中的评审指令与 Diff 执行只读审查，最后一行单独输出 VERDICT: APPROVED 或 VERDICT: CHANGES_REQUESTED"
+      local -a oc_args=(--archived)
+      help_out="$(opencode run --help 2>&1 || true)"
+      [[ "$help_out" == *"--agent"* ]] && oc_args+=(--agent plan)
+      if [[ -n "$resolved_model" ]]; then
+        local oc_model_arg="$resolved_model"
+        if [[ "$oc_model_arg" != *"#"* ]] && [[ "${PEER_OPENCODE_EFFORT_VARIANT:-1}" != "0" ]] && [[ -n "$mapped_effort" ]]; then
+          oc_model_arg="${oc_model_arg}#${mapped_effort}"
+        fi
+        oc_args+=(--model "$oc_model_arg")
+      fi
+      opencode run "${oc_args[@]}" "请严格读取附件中的评审指令与 Diff 执行独立无状态只读审查，最后一行单独输出 VERDICT: APPROVED 或 VERDICT: CHANGES_REQUESTED" --file "$prompt_file" </dev/null
       ;;
     *)
       return 1
@@ -118,56 +990,98 @@ invoke_cli_family() {
 run_peer_llm() {
   local prompt_file="$1"
   local output_file="$2"
+  local profile="${3:-STANDARD}"
+  validate_reviewer_settings || exit 1
+  local mode host_gen raw_effort res_model res_effort eff_banner chosen_cli pre_fp post_fp
   local active_cmd="${PEER_REVIEW_CMD:-$DEFAULT_PEER_CMD}"
-  local cli_rc=0
-  local host_gen
+  local cli_rc=0 sel_rc=0
+  mode="$(resolve_peer_review_mode)"
   host_gen="$(detect_host_generator)"
+  raw_effort="$(resolve_profile_raw_effort "$profile")"
   rm -f "$output_file"
 
   if [[ -n "$active_cmd" ]] && [[ "$active_cmd" != "<"* ]]; then
     local cmd_head="${active_cmd%% *}"
     cmd_head="${cmd_head##*/}"
-    if [[ "$cmd_head" == "$host_gen" ]] && [[ "${ALLOW_SELF_REVIEW:-0}" != "1" ]] && [[ -z "${PEER_REVIEW_CMD:-}" ]]; then
-      echo "[Peer Review] DEFAULT_PEER_CMD (${cmd_head}) 与当前编码宿主 (${host_gen}) 同源，自动切换至动态异构配对..." >&2
-    else
-      if [[ "$active_cmd" =~ ^(codex|claude|gemini|opencode)$ ]]; then
-        invoke_cli_family "$active_cmd" "$prompt_file" | tee "$output_file" || cli_rc=$?
+    case "$cmd_head" in
+      gemin[i])
+        echo "ERROR: 旧版 ${cmd_head} CLI 已退役！请改用 agy（Antigravity CLI），或清空 PEER_REVIEW_CMD / DEFAULT_PEER_CMD 交由 v3.4 自动路由。" >&2
+        exit 1
+        ;;
+    esac
+    local host_vendor cmd_vendor="" inline_mdl=""
+    host_vendor="$(detect_host_vendor_family "$host_gen")"
+    if is_supported_peer_cli "$active_cmd"; then
+      cmd_vendor="$(resolve_cli_vendor_family "$active_cmd" "$profile")"
+    elif is_supported_peer_cli "$cmd_head"; then
+      inline_mdl="$(extract_inline_cmd_model "$active_cmd")"
+      if [[ -n "$inline_mdl" ]]; then
+        cmd_vendor="$(infer_model_vendor_family "$inline_mdl")"
       else
+        cmd_vendor="$(resolve_cli_vendor_family "$cmd_head" "$profile")"
+      fi
+    fi
+    if [[ "$mode" == "cross" ]] && { { [[ "$host_gen" != "unknown" ]] && [[ "$cmd_head" == "$host_gen" ]]; } || { [[ "$host_vendor" != "unknown" ]] && [[ -n "$cmd_vendor" ]] && [[ "$cmd_vendor" != "unknown" ]] && [[ "$cmd_vendor" == "$host_vendor" ]]; }; }; then
+      if [[ -n "${PEER_REVIEW_CMD:-}" ]]; then
+        echo "ERROR: PEER_REVIEW_MODE=cross 要求跨模型家族异构交叉评审，但 PEER_REVIEW_CMD (${active_cmd}) 与当前编码宿主 (${host_gen}, family=${host_vendor}) 同源！" >&2
+        exit 2
+      fi
+      echo "[Peer Review] DEFAULT_PEER_CMD (${cmd_head}) 与当前编码宿主 (${host_gen}) 同源，自动切换至 cross 异构路由..." >&2
+    elif [[ "$mode" == "cross" ]] && [[ -z "${PEER_REVIEW_CMD:-}" ]] && { [[ "$host_gen" == "unknown" ]] || [[ "$host_vendor" == "unknown" ]] || [[ -z "$cmd_vendor" ]] || [[ "$cmd_vendor" == "unknown" ]]; }; then
+      echo "[Peer Review] 跳过未经跨家族异构证明的 DEFAULT_PEER_CMD (${cmd_head})，转交 cross 严格校验..." >&2
+    else
+      pre_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
+      if is_supported_peer_cli "$active_cmd"; then
+        if ! command -v "$active_cmd" >/dev/null 2>&1; then
+          echo "ERROR: 指定的评审 CLI (${active_cmd}) 未在 PATH 中安装！" >&2
+          exit 2
+        fi
+        res_model="$(resolve_model_for_cli "$active_cmd" "$profile")"
+        res_effort="$(map_effort_for_cli "$active_cmd" "$raw_effort")"
+        eff_banner="$(format_effective_effort_for_banner "$active_cmd" "$res_model" "$res_effort")"
+        echo "[Peer Review] mode=${mode} | host=${host_gen} | reviewer=${active_cmd} | profile=${profile} | model=${res_model:-cli-default} | effort=${eff_banner}" >&2
+        invoke_cli_family "$active_cmd" "$prompt_file" "$res_model" "$res_effort" | tee "$output_file" || cli_rc=$?
+      else
+        echo "[Peer Review] mode=${mode} | host=${host_gen} | reviewer=custom-cmd | profile=${profile} | model=${PEER_MODEL:-custom} | effort=${raw_effort}" >&2
         ( eval "$active_cmd" ) < "$prompt_file" | tee "$output_file" || cli_rc=$?
       fi
+      post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
+      if [[ "$pre_fp" != "$post_fp" ]]; then
+        rm -f "$output_file"
+        echo "ERROR [硬熔断 exit=42]: 只读评审红线违规！评审子进程擅自修改了工作区文件、未跟踪文件或评审印章，严禁自动重跑覆盖现场，请人工核查以下变更：" >&2
+        GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false status --short >&2 || true
+        exit 42
+      fi
       if (( cli_rc != 0 )); then
-        echo "ERROR: 异构评审 CLI 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
+        echo "ERROR: 评审 CLI 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
         exit 3
       fi
       return 0
     fi
   fi
-  local candidate
-  for candidate in codex claude gemini opencode; do
-    [[ "$candidate" == "$host_gen" ]] && continue
-    if command -v "$candidate" >/dev/null 2>&1; then
-      echo "[Peer Review] 自动选用异构评审引擎: ${candidate} (当前编码宿主: ${host_gen})" >&2
-      invoke_cli_family "$candidate" "$prompt_file" | tee "$output_file" || cli_rc=$?
-      if (( cli_rc != 0 )); then
-        echo "ERROR: 异构评审 CLI (${candidate}) 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
-        exit 3
-      fi
-      return 0
-    fi
-  done
 
-  if [[ "${ALLOW_SELF_REVIEW:-0}" == "1" ]] && [[ "$host_gen" != "unknown" ]] && command -v "$host_gen" >/dev/null 2>&1; then
-    echo "WARNING: ALLOW_SELF_REVIEW=1，回退使用同源 CLI (${host_gen}) 执行评审。" >&2
-    invoke_cli_family "$host_gen" "$prompt_file" | tee "$output_file" || cli_rc=$?
-    if (( cli_rc != 0 )); then
-      echo "ERROR: 评审 CLI (${host_gen}) 进程异常退出 (exit=${cli_rc}，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
-      exit 3
-    fi
-    return 0
+  chosen_cli="$(select_peer_cli_candidate "$mode" "$host_gen" "0" "$profile")" || sel_rc=$?
+  if (( sel_rc != 0 )); then
+    exit "$sel_rc"
   fi
-
-  echo "ERROR: 未找到与当前编码宿主 (${host_gen}) 异构的评审 CLI！请安装另一模型家族 CLI（codex / claude / gemini / opencode）或显式设置 PEER_REVIEW_CMD。" >&2
-  exit 2
+  res_model="$(resolve_model_for_cli "$chosen_cli" "$profile")"
+  res_effort="$(map_effort_for_cli "$chosen_cli" "$raw_effort")"
+  eff_banner="$(format_effective_effort_for_banner "$chosen_cli" "$res_model" "$res_effort")"
+  echo "[Peer Review] mode=${mode} | host=${host_gen} | reviewer=${chosen_cli} | profile=${profile} | model=${res_model:-cli-default} | effort=${eff_banner}" >&2
+  pre_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
+  invoke_cli_family "$chosen_cli" "$prompt_file" "$res_model" "$res_effort" | tee "$output_file" || cli_rc=$?
+  post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
+  if [[ "$pre_fp" != "$post_fp" ]]; then
+    rm -f "$output_file"
+    echo "ERROR [硬熔断 exit=42]: 只读评审红线违规！评审子进程 (${chosen_cli}) 擅自修改了工作区文件、未跟踪文件或评审印章，严禁自动重跑覆盖现场，请人工核查以下变更：" >&2
+    GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false status --short >&2 || true
+    exit 42
+  fi
+  if (( cli_rc != 0 )); then
+    echo "ERROR: 评审 CLI (${chosen_cli}) 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
+    exit 3
+  fi
+  return 0
 }
 
 resolve_input_file() {
@@ -209,8 +1123,6 @@ to_repo_rel_path() {
   fi
   return 1
 }
-
-SPEC_STATE_ROOT="${REPO_ROOT}/.wt-meta/peer-review/_specs"
 
 spec_state_dir_for() {
   local rel="$1"
@@ -396,12 +1308,14 @@ require_approved_specs_before_code_r1() {
   local base_sha="$1"
   local head_sha="$2"
   local senv sdir cur_hash stamp_hash
+  ensure_safe_state_dir "$SPEC_STATE_ROOT"
   for senv in "${SPEC_STATE_ROOT}"/spec-*/spec-state.env; do
+    [[ -e "$senv" || -L "$senv" ]] || continue
+    ensure_safe_state_path "$senv"
     [[ -f "$senv" ]] || continue
     sdir="$(dirname "$senv")"
     (
-      # shellcheck disable=SC1090
-      source "$senv"
+      safe_source_state_file "$senv"
       if [[ -z "${SPEC_REL_PATH:-}" ]] || [[ ! -f "${REPO_ROOT}/${SPEC_REL_PATH}" ]]; then
         exit 0
       fi
@@ -432,6 +1346,8 @@ require_approved_specs_before_code_r1() {
       docs/specs/*/*.md|docs/specs/*.md)
         [[ -f "${REPO_ROOT}/${dfile}" ]] || continue
         sdir="$(spec_state_dir_for "$dfile")"
+        ensure_safe_state_dir "$sdir"
+        ensure_safe_state_path "${sdir}/SPEC_APPROVED"
         cur_hash="$(file_sha256 "${REPO_ROOT}/${dfile}")"
         stamp_hash=""
         [[ -f "${sdir}/SPEC_APPROVED" ]] && stamp_hash="$(cat "${sdir}/SPEC_APPROVED")"
@@ -448,6 +1364,7 @@ require_approved_specs_before_code_r1() {
 is_head_approved() {
   local head_sha
   head_sha="$(git rev-parse HEAD)"
+  ensure_safe_state_path "${STATE_DIR}/APPROVED"
   [[ -f "${STATE_DIR}/APPROVED" ]] && [[ "$(cat "${STATE_DIR}/APPROVED")" == "$head_sha" ]]
 }
 
@@ -470,7 +1387,7 @@ run_deterministic_preflight() {
   local pre_rc=0
   ( CI="${CI:-true}" eval "$VERIFY_CMD" < /dev/null ) || pre_rc=$?
   if (( pre_rc != 0 )); then
-    echo "ERROR: 本地确定性预检未通过 (exit=${pre_rc})！请先修复编译/类型/单测错误并提交后再发起异构评审（本轮未消耗评审轮次）。" >&2
+    echo "ERROR: 本地确定性预检未通过 (exit=${pre_rc})！请先修复编译/类型/单测错误并提交后再发起本地封账评审（本轮未消耗评审轮次）。" >&2
     exit 1
   fi
 }
@@ -562,7 +1479,7 @@ require_valid_verdict() {
     END { print res }
   ' "$file")"
   if [[ "$v" != "APPROVED" ]] && [[ "$v" != "CHANGES_REQUESTED" ]]; then
-    echo "ERROR: 异构评审 CLI 未返回独立成行的有效判定标记（可能遭遇流式截断、API 限流或格式异常，详见 ${file}）。本轮不计入封账轮次，修复后可直接重跑！" >&2
+    echo "ERROR: 评审 CLI 未返回独立成行的有效判定标记（可能遭遇流式截断、API 限流或格式异常，详见 ${file}）。本轮不计入封账轮次，修复后可直接重跑！" >&2
     exit 3
   fi
   echo "$v"
@@ -693,6 +1610,9 @@ parse_r2_convergence() {
 }
 
 MODE="${1:-help}"
+if [[ "$MODE" != "help" && "$MODE" != "-h" && "$MODE" != "--help" ]]; then
+  validate_reviewer_settings || exit 1
+fi
 
 case "$MODE" in
   plan)
@@ -713,7 +1633,7 @@ case "$MODE" in
     PLAN_OUT="${STATE_DIR}/plan-review.md"
     {
       cat <<EOF
-你是只读异构架构评审员（Generator != Reviewer）。请用不超过 30 秒审阅下方单域常规实施计划（Plan 微审），严禁讨论代码风格、命名品味或过度设计。
+你是独立无状态只读架构评审员（Fresh Stateless Read-Only Reviewer，零编码上下文偏见）。请用不超过 30 秒审阅下方单域常规实施计划（Plan 微审），严禁讨论代码风格、命名品味或过度设计。
 仅围绕以下 3 个维度排查致命架构硬伤（最多列出 3 条，若无硬伤直接放行）：
 1. 接口契约、数据结构与调用边界是否存在明显自相矛盾或越界破坏共享契约（若触及跨模块契约/DB 表结构，必须打回要求先拆 contract-spine 走深度契约审查）？
 2. 核心异常分支、并发幂等、事务回滚或鉴权边界是否有致命遗漏？
@@ -730,7 +1650,7 @@ EOF
       cat "$PLAN_FILE"
     } > "$PLAN_PROMPT"
     echo "=== [Gate 0 · 单域 Plan 30s 前置微审] 正在审阅 ${RAW_PLAN} ==="
-    run_peer_llm "$PLAN_PROMPT" "$PLAN_OUT"
+    run_peer_llm "$PLAN_PROMPT" "$PLAN_OUT" "FAST"
     VERDICT="$(require_valid_verdict "$PLAN_OUT")"
     if [[ "$VERDICT" == "APPROVED" ]]; then
       echo "[Plan 微审通过] 架构与切片边界清晰，可开始第一层 TDD 编码。"
@@ -753,6 +1673,8 @@ EOF
       exit 1
     fi
     SPEC_DIR="$(spec_state_dir_for "$SPEC_REL")"
+    ensure_safe_state_dir "$SPEC_DIR"
+    ensure_safe_state_path "${SPEC_DIR}/SPEC_APPROVED"
     mkdir -p "$SPEC_DIR"
     CUR_SPEC_HASH="$(file_sha256 "$SPEC_FILE")"
 
@@ -763,9 +1685,8 @@ EOF
     if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]]; then
       echo "[Info] 检测到 '${SPEC_REL}' 在获批后发生了内容变更，旧 SPEC_APPROVED 印章自动失效，重新启动第 1 轮契约深审..."
       rm -f "${SPEC_DIR}/SPEC_APPROVED" "${SPEC_DIR}/spec-state.env" "${SPEC_DIR}/rebuttal.md" "${SPEC_DIR}"/spec-r*
-    elif [[ -f "${SPEC_DIR}/spec-state.env" ]]; then
-      # shellcheck disable=SC1090
-      source "${SPEC_DIR}/spec-state.env"
+    elif [[ -f "${SPEC_DIR}/spec-state.env" || -L "${SPEC_DIR}/spec-state.env" ]]; then
+      safe_source_state_file "${SPEC_DIR}/spec-state.env"
       if [[ "${SPEC_HALTED_42:-0}" == "1" ]]; then
         echo "ERROR [契约蓝图深审硬熔断已激活]: '${SPEC_REL}' 已在第 ${SPEC_ROUND:-2} 轮触发硬熔断（详见 ${SPEC_LAST_VERDICT_FILE:-${SPEC_DIR}/spec-r2-verdict.md}）！" >&2
         echo "严禁重跑 contract-spec 绕过封账熔断！请交人类拍板（人类授权继续修订执行: scripts/local-peer-review.sh continue-sealed --human-approved ${SPEC_REL}）。" >&2
@@ -783,7 +1704,7 @@ EOF
     cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-last.snapshot.md"
     {
       cat <<EOF
-你是只读首席异构架构契约审计官（Generator != Reviewer，深度封账重审模式 — 严禁按 30 秒微审敷衍放水！）。
+你是独立无状态只读首席架构契约审计官（Fresh Stateless Contract Auditor，深度封账重审模式 — 严禁按 30 秒微审敷衍放水！）。
 项目契约与跨 Worktree 架构蓝图是所有后续并行开发的地基；一旦契约存在歧义、共享状态碰撞或漏定错误/兼容语义，下游多个 Worktree 将大规模返工。
 
 请结合下方【存量仓库上下文】对【待审架构与脊柱契约蓝图 (${SPEC_REL})】逐项执行严苛的【六维脊柱契约必审红线】排查：
@@ -818,7 +1739,7 @@ EOF
     } >> "$SPEC_PROMPT"
 
     echo "=== [Gate 0 · 脊柱契约蓝图六维深审 R1] 正在深度审阅 ${SPEC_REL}（已挂载仓库上下文） ==="
-    run_peer_llm "$SPEC_PROMPT" "$SPEC_LEDGER"
+    run_peer_llm "$SPEC_PROMPT" "$SPEC_LEDGER" "DEEP"
     VERDICT="$(require_valid_verdict "$SPEC_LEDGER")"
     if [[ "$VERDICT" == "APPROVED" ]]; then
       SPEC_CNT=0
@@ -861,6 +1782,8 @@ EOF
       exit 1
     fi
     SPEC_DIR="$(spec_state_dir_for "$SPEC_REL")"
+    ensure_safe_state_dir "$SPEC_DIR"
+    ensure_safe_state_path "${SPEC_DIR}/SPEC_APPROVED"
     CUR_SPEC_HASH="$(file_sha256 "$SPEC_FILE")"
     if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]] && [[ "$(cat "${SPEC_DIR}/SPEC_APPROVED")" == "$CUR_SPEC_HASH" ]]; then
       echo "[Info] 契约蓝图 '${SPEC_REL}' 已持有有效的 SPEC_APPROVED 印章。"
@@ -874,8 +1797,7 @@ EOF
       echo "ERROR: 未找到 '${SPEC_REL}' 的第 1 轮契约深审账单，请先执行: scripts/local-peer-review.sh contract-spec ${SPEC_REL}" >&2
       exit 1
     fi
-    # shellcheck disable=SC1090
-    source "${SPEC_DIR}/spec-state.env"
+    safe_source_state_file "${SPEC_DIR}/spec-state.env"
     if [[ "${SPEC_HALTED_42:-0}" == "1" ]]; then
       echo "ERROR [契约蓝图深审硬熔断已激活]: '${SPEC_REL}' 已在第 ${SPEC_ROUND:-2} 轮触发硬熔断（详见 ${SPEC_LAST_VERDICT_FILE}）！请交人类拍板。" >&2
       exit 42
@@ -901,7 +1823,7 @@ EOF
     SPEC_R2_OUT="${SPEC_DIR}/spec-r2-verdict.md"
     {
       cat <<EOF
-你是只读首席异构架构契约审计官（第 2 轮：契约蓝图封账账单增量核销 / Sealed Spec Delta Verification）。
+你是独立无状态只读首席架构契约审计官（第 2 轮：契约蓝图封账账单增量核销 / Sealed Spec Delta Verification）。
 待审蓝图: ${SPEC_REL} | R1 初始契约阻断数: ${SPEC_BLOCKER_COUNT:-1}
 
 【封账核销纪律 — 严禁移动球门】：
@@ -943,7 +1865,7 @@ EOF
     } >> "$SPEC_R2_PROMPT"
 
     echo "=== [Gate 0 · 脊柱契约蓝图深审 R2 封账核销] 正在核验 ${SPEC_REL} ==="
-    run_peer_llm "$SPEC_R2_PROMPT" "$SPEC_R2_OUT"
+    run_peer_llm "$SPEC_R2_PROMPT" "$SPEC_R2_OUT" "DEEP"
     VERDICT="$(require_valid_verdict "$SPEC_R2_OUT")"
     cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-last.snapshot.md"
 
@@ -974,7 +1896,7 @@ EOF
       if [[ "$ESC_C" == "ARCH_CONTRACT_CONFLICT" ]]; then
         SPEC_HALT_WHY="涉及跨系统/外部协议根本冲突 (ARCH_CONTRACT_CONFLICT)"
       elif [[ "$PURE_SPEC_REBUTTAL" == "1" ]]; then
-        SPEC_HALT_WHY="未修订蓝图仅提交申诉且被异构架构审计驳回"
+        SPEC_HALT_WHY="未修订蓝图仅提交申诉且被独立架构审计驳回"
       elif (( TOT_REM_C < ${SPEC_BLOCKER_COUNT:-1} )); then
         CAN_SPEC_R3=1
       elif (( ${SPEC_BLOCKER_COUNT:-1} == 1 && UNRES_C == 1 && NEW_REG_C == 0 )); then
@@ -1029,6 +1951,8 @@ EOF
       exit 1
     fi
     SPEC_DIR="$(spec_state_dir_for "$SPEC_REL")"
+    ensure_safe_state_dir "$SPEC_DIR"
+    ensure_safe_state_path "${SPEC_DIR}/SPEC_APPROVED"
     CUR_SPEC_HASH="$(file_sha256 "$SPEC_FILE")"
     if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]] && [[ "$(cat "${SPEC_DIR}/SPEC_APPROVED")" == "$CUR_SPEC_HASH" ]]; then
       echo "[Info] 契约蓝图 '${SPEC_REL}' 已持有有效的 SPEC_APPROVED 印章。"
@@ -1042,8 +1966,7 @@ EOF
       echo "ERROR: 未找到 '${SPEC_REL}' 的第 1 轮契约账单，请先执行 contract-spec。" >&2
       exit 1
     fi
-    # shellcheck disable=SC1090
-    source "${SPEC_DIR}/spec-state.env"
+    safe_source_state_file "${SPEC_DIR}/spec-state.env"
     if (( ${SPEC_ROUND:-0} < 2 )); then
       echo "ERROR: 尚未完成 contract-spec-r2，请先执行: scripts/local-peer-review.sh contract-spec-r2 ${SPEC_REL}" >&2
       exit 1
@@ -1069,7 +1992,7 @@ EOF
     SPEC_R3_OUT="${SPEC_DIR}/spec-r${NEXT_SPEC_ROUND}-verdict.md"
     {
       cat <<EOF
-你是只读首席异构架构契约审计官（第 ${NEXT_SPEC_ROUND} 轮：契约蓝图残余尾项终审收口 / Final Sealed Spec Verification）。
+你是独立无状态只读首席架构契约审计官（第 ${NEXT_SPEC_ROUND} 轮：契约蓝图残余尾项终审收口 / Final Sealed Spec Verification）。
 【终审封账免追诉铁律】：所有在前序核销记录中已标为 RESOLVED 的 [Ci] 契约项永久销号免追诉，严禁翻案！本轮仅核查上一轮残留的 UNRESOLVED 尾项是否在本次修订中彻底闭环，以及本次修订是否引入与存量仓库冲突的新契约矛盾。
 
 === 第 1 轮契约深审账单 ===
@@ -1103,7 +2026,7 @@ EOF
     } >> "$SPEC_R3_PROMPT"
 
     echo "=== [Gate 0 · 脊柱契约蓝图深审 R${NEXT_SPEC_ROUND} 终审收口] 正在审阅 ${SPEC_REL} ==="
-    run_peer_llm "$SPEC_R3_PROMPT" "$SPEC_R3_OUT"
+    run_peer_llm "$SPEC_R3_PROMPT" "$SPEC_R3_OUT" "FAST"
     VERDICT="$(require_valid_verdict "$SPEC_R3_OUT")"
     cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-last.snapshot.md"
     if [[ "$VERDICT" == "APPROVED" ]]; then
@@ -1154,18 +2077,18 @@ EOF
     SAVED_PARENT=""
     SAVED_REVIEW_MODE=""
     for env_src in "${STATE_DIR}/sticky.env" "${STATE_DIR}/state.env"; do
+      [[ -e "$env_src" || -L "$env_src" ]] || continue
+      ensure_safe_state_path "$env_src"
       [[ -f "$env_src" ]] || continue
       if [[ -z "$SAVED_PARENT" ]]; then
         SAVED_PARENT="$(
-          # shellcheck disable=SC1090
-          source "$env_src" 2>/dev/null || true
+          safe_source_state_file "$env_src" 2>/dev/null || true
           printf '%s' "${PARENT_REF:-${STICKY_PARENT_REF:-}}"
         )"
       fi
       if [[ "$SAVED_REVIEW_MODE" != "contract" ]]; then
         CAND_MODE="$(
-          # shellcheck disable=SC1090
-          source "$env_src" 2>/dev/null || true
+          safe_source_state_file "$env_src" 2>/dev/null || true
           printf '%s' "${REVIEW_MODE:-${STICKY_REVIEW_MODE:-}}"
         )"
         [[ -n "$CAND_MODE" ]] && SAVED_REVIEW_MODE="$CAND_MODE"
@@ -1188,9 +2111,8 @@ EOF
       exit 0
     fi
 
-    if [[ ! -f "${STATE_DIR}/APPROVED" ]] && [[ -f "${STATE_DIR}/state.env" ]]; then
-      # shellcheck disable=SC1090
-      source "${STATE_DIR}/state.env"
+    if [[ ! -f "${STATE_DIR}/APPROVED" ]] && [[ -f "${STATE_DIR}/state.env" || -L "${STATE_DIR}/state.env" ]]; then
+      safe_source_state_file "${STATE_DIR}/state.env"
       if [[ "${HALTED_42:-0}" == "1" ]]; then
         echo "ERROR [封账评审硬熔断已激活]: 当前分支已在第 ${ROUND_COUNT:-2} 轮触发硬熔断（详见 ${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}）！" >&2
         echo "严禁重跑 r1 绕过封账熔断！请立即停机交人类开发者拍板（人类授权继续修补执行 continue-sealed --human-approved，推翻重做才执行 reset）。" >&2
@@ -1264,7 +2186,7 @@ EOF
     R1_LEDGER="${STATE_DIR}/r1-ledger.md"
     {
       cat <<EOF
-你是只读异构代码评审员（第 1 轮：封账初审 / Sealed First-Pass Review | 评审强度: ${REVIEW_MODE}）。
+你是独立无状态只读代码评审员（第 1 轮：封账初审 / Sealed First-Pass Review | 评审强度: ${REVIEW_MODE}）。
 当前分支: ${CURRENT_BRANCH} | 父基线: ${PARENT_REF} (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7})
 
 【铁血评审纪律 — 违反即视为无效评审】
@@ -1294,13 +2216,15 @@ EOF
     if [[ "$REVIEW_MODE" == "contract" ]]; then
       printf '\n=== 契约深审关联仓库上下文、已批复蓝图与完整契约文件快照 ===\n' >> "$R1_PROMPT"
       local_ctx_args=()
+      ensure_safe_state_path "$SPEC_STATE_ROOT"
       for senv in "${SPEC_STATE_ROOT}"/spec-*/spec-state.env; do
+        [[ -e "$senv" || -L "$senv" ]] || continue
+        ensure_safe_state_path "$senv"
         [[ -f "$senv" ]] || continue
         sdir="$(dirname "$senv")"
-        if [[ -f "${sdir}/SPEC_APPROVED" ]]; then
+        if [[ -f "${sdir}/SPEC_APPROVED" && ! -L "${sdir}/SPEC_APPROVED" ]]; then
           approved_spec_rel="$(
-            # shellcheck disable=SC1090
-            source "$senv" 2>/dev/null || true
+            safe_source_state_file "$senv" 2>/dev/null || true
             printf '%s' "${SPEC_REL_PATH:-}"
           )"
           if [[ -n "$approved_spec_rel" ]] && [[ -f "${REPO_ROOT}/${approved_spec_rel}" ]] && [[ "$(cat "${sdir}/SPEC_APPROVED")" == "$(file_sha256 "${REPO_ROOT}/${approved_spec_rel}")" ]]; then
@@ -1342,8 +2266,10 @@ VERDICT: APPROVED
 EOF
     } >> "$R1_PROMPT"
 
-    echo "=== [Round 1 · 本地异构封账初审] 基线 ${PARENT_REF} (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7}) ==="
-    run_peer_llm "$R1_PROMPT" "$R1_LEDGER"
+    R1_PROFILE="STANDARD"
+    [[ "$REVIEW_MODE" == "contract" ]] && R1_PROFILE="DEEP"
+    echo "=== [Round 1 · 本地封账初审 (${R1_PROFILE})] 基线 ${PARENT_REF} (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7}) ==="
+    run_peer_llm "$R1_PROMPT" "$R1_LEDGER" "$R1_PROFILE"
     VERDICT="$(require_valid_verdict "$R1_LEDGER")"
 
     if [[ "$VERDICT" == "APPROVED" ]]; then
@@ -1404,8 +2330,7 @@ EOF
       echo "ERROR: 未找到第 1 轮封账账单，请先执行: scripts/local-peer-review.sh r1 [parent-branch]" >&2
       exit 1
     fi
-    # shellcheck disable=SC1090
-    source "${STATE_DIR}/state.env"
+    safe_source_state_file "${STATE_DIR}/state.env"
 
     if [[ "${HALTED_42:-0}" == "1" ]]; then
       echo "ERROR [封账评审硬熔断已激活]: 分支 ${CURRENT_BRANCH} 已在第 ${ROUND_COUNT:-2} 轮触发硬熔断（详见 ${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}）！" >&2
@@ -1447,7 +2372,7 @@ EOF
     R2_OUT="${STATE_DIR}/r2-verdict.md"
     {
       cat <<EOF
-你是只读异构代码评审员（第 2 轮：封账账单增量核销与收敛判别 / Delta-Only Verification）。
+你是独立无状态只读代码评审员（第 2 轮：封账账单增量核销与收敛判别 / Delta-Only Verification）。
 当前分支: ${CURRENT_BRANCH} | 评审模式: ${REVIEW_MODE:-standard} | 仅审修复增量: ${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7} | R1 初始阻断数: ${R1_BLOCKER_COUNT:-1}
 
 【封账免追诉铁律 — 严禁移动球门】
@@ -1482,8 +2407,10 @@ VERDICT: APPROVED
 EOF
     } > "$R2_PROMPT"
 
-    echo "=== [Round 2 · 封账账单增量核销] 仅审补丁 ${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7} ==="
-    run_peer_llm "$R2_PROMPT" "$R2_OUT"
+    R2_PROFILE="STANDARD"
+    [[ "${REVIEW_MODE:-standard}" == "contract" ]] && R2_PROFILE="DEEP"
+    echo "=== [Round 2 · 封账账单增量核销 (${R2_PROFILE})] 仅审补丁 ${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7} ==="
+    run_peer_llm "$R2_PROMPT" "$R2_OUT" "$R2_PROFILE"
     VERDICT="$(require_valid_verdict "$R2_OUT")"
 
     if [[ "$VERDICT" == "APPROVED" ]]; then
@@ -1522,7 +2449,7 @@ EOF
       if [[ "$ESC_REASON" == "ARCH_CONTRACT_CONFLICT" ]]; then
         HALT_REASON="涉及公共契约或架构语义分歧 (ARCH_CONTRACT_CONFLICT)"
       elif [[ "$PURE_REBUTTAL_MODE" == "1" ]]; then
-        HALT_REASON="未修改代码仅提交 rebuttal.md 申诉且被异构评审驳回，需人类裁决分歧"
+        HALT_REASON="未修改代码仅提交 rebuttal.md 申诉且被独立封账评审驳回，需人类裁决分歧"
       elif (( TOTAL_REMAINING < ${R1_BLOCKER_COUNT:-1} )); then
         CAN_AUTO_R3=1
       elif (( ${R1_BLOCKER_COUNT:-1} == 1 && UNRESOLVED_CNT == 1 && NEW_REG_CNT == 0 )); then
@@ -1598,8 +2525,7 @@ EOF
       echo "ERROR: 未找到第 1 轮封账账单，请先执行: scripts/local-peer-review.sh r1 [parent-branch]" >&2
       exit 1
     fi
-    # shellcheck disable=SC1090
-    source "${STATE_DIR}/state.env"
+    safe_source_state_file "${STATE_DIR}/state.env"
 
     if (( ${ROUND_COUNT:-0} < 2 )); then
       echo "ERROR: 当前尚未完成第 2 轮核销，请先执行: scripts/local-peer-review.sh r2" >&2
@@ -1642,7 +2568,7 @@ EOF
     R3_OUT="${STATE_DIR}/r${NEXT_ROUND}-verdict.md"
     {
       cat <<EOF
-你是只读异构代码评审员（第 ${NEXT_ROUND} 轮：封账残余尾项终审收口 / Final Sealed Tail Verification）。
+你是独立无状态只读代码评审员（第 ${NEXT_ROUND} 轮：封账残余尾项终审收口 / Final Sealed Tail Verification）。
 当前分支: ${CURRENT_BRANCH} | 评审模式: ${REVIEW_MODE:-standard} | 本轮新增收口补丁: ${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7} | 累计修复范围: ${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7}
 
 【终审封账免追诉铁律 — 违反即视为无效评审】
@@ -1690,7 +2616,7 @@ EOF
     } > "$R3_PROMPT"
 
     echo "=== [Round ${NEXT_ROUND} · 封账残余尾项终审收口] 审阅收口补丁 ${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7} ==="
-    run_peer_llm "$R3_PROMPT" "$R3_OUT"
+    run_peer_llm "$R3_PROMPT" "$R3_OUT" "FAST"
     VERDICT="$(require_valid_verdict "$R3_OUT")"
 
     if [[ "$VERDICT" == "APPROVED" ]]; then
@@ -1759,12 +2685,13 @@ EOF
         exit 1
       fi
       TARGET_SPEC_DIR="$(spec_state_dir_for "$TARGET_SPEC_REL")"
+      ensure_safe_state_dir "$TARGET_SPEC_DIR"
+      ensure_safe_state_path "${TARGET_SPEC_DIR}/SPEC_APPROVED"
       if [[ ! -f "${TARGET_SPEC_DIR}/spec-state.env" ]]; then
         echo "ERROR: '${TARGET_SPEC_REL}' 不存在进行中的契约深审会话。" >&2
         exit 1
       fi
-      # shellcheck disable=SC1090
-      source "${TARGET_SPEC_DIR}/spec-state.env"
+      safe_source_state_file "${TARGET_SPEC_DIR}/spec-state.env"
       CUR_TARGET_HASH="$(file_sha256 "$TARGET_SPEC_FILE")"
       if [[ -f "${TARGET_SPEC_DIR}/SPEC_APPROVED" ]] && [[ "$(cat "${TARGET_SPEC_DIR}/SPEC_APPROVED")" == "$CUR_TARGET_HASH" ]]; then
         echo "[Info] 契约蓝图 '${TARGET_SPEC_REL}' 已持有有效 SPEC_APPROVED 印章，无需解锁。"
@@ -1800,8 +2727,7 @@ EOF
       echo "ERROR: 当前分支不存在进行中的封账评审会话，无需 continue-sealed（请直接运行 r1）。" >&2
       exit 1
     fi
-    # shellcheck disable=SC1090
-    source "${STATE_DIR}/state.env"
+    safe_source_state_file "${STATE_DIR}/state.env"
     if is_head_approved; then
       echo "[Info] 当前 HEAD 已持有有效 APPROVED 通行证，无需解锁。"
       exit 0
@@ -1838,8 +2764,16 @@ EOF
     ;;
 
   status)
+    validate_reviewer_settings || exit 1
     HEAD_NOW="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+    ST_MODE="$(resolve_peer_review_mode)"
+    ST_HOST="$(detect_host_generator)"
+    ST_REV="$(select_peer_cli_candidate "$ST_MODE" "$ST_HOST" "1" "STANDARD")"
     echo "分支: ${CURRENT_BRANCH} | HEAD: ${HEAD_NOW:0:7} | 状态目录: ${STATE_DIR}"
+    echo "评审配置: mode=${ST_MODE} | host=${ST_HOST} | reviewer=${ST_REV} | effort(FAST/STANDARD/DEEP)=$(resolve_profile_raw_effort FAST)/$(resolve_profile_raw_effort STANDARD)/$(resolve_profile_raw_effort DEEP)"
+    ensure_safe_state_dir "$STATE_DIR"
+    ensure_safe_state_path "${STATE_DIR}/state.env"
+    ensure_safe_state_path "${STATE_DIR}/APPROVED"
     [[ -f "${STATE_DIR}/state.env" ]] && cat "${STATE_DIR}/state.env" || echo "尚未发起本地封账评审。"
     if [[ -f "${STATE_DIR}/APPROVED" ]]; then
       APP_SHA="$(cat "${STATE_DIR}/APPROVED")"
@@ -1849,12 +2783,14 @@ EOF
         echo "APPROVAL_STATUS=STALE (获批快照 ${APP_SHA:0:7} != 当前 HEAD ${HEAD_NOW:0:7}，需重跑 r1)"
       fi
     fi
+    ensure_safe_state_dir "$SPEC_STATE_ROOT"
     for senv in "${SPEC_STATE_ROOT}"/spec-*/spec-state.env; do
+      [[ -e "$senv" || -L "$senv" ]] || continue
+      ensure_safe_state_path "$senv"
       [[ -f "$senv" ]] || continue
       sdir="$(dirname "$senv")"
       (
-        # shellcheck disable=SC1090
-        source "$senv"
+        safe_source_state_file "$senv"
         [[ -n "${SPEC_REL_PATH:-}" ]] && [[ -f "${REPO_ROOT}/${SPEC_REL_PATH}" ]] || exit 0
         cur_sh="$(file_sha256 "${REPO_ROOT}/${SPEC_REL_PATH}")"
         if [[ -f "${sdir}/SPEC_APPROVED" ]]; then
@@ -1873,6 +2809,8 @@ EOF
     ;;
 
   reset)
+    ensure_safe_state_dir "$STATE_DIR"
+    ensure_safe_state_dir "$SPEC_STATE_ROOT"
     if [[ "${2:-}" == "--all" ]]; then
       rm -rf "$STATE_DIR" "$SPEC_STATE_ROOT"
       echo "已重置分支 ${CURRENT_BRANCH} 及当前 Worktree 全部契约蓝图的本地封账评审状态。"

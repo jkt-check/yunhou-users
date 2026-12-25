@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/yunhou/users/internal/model"
 	"github.com/yunhou/users/internal/service"
+	"github.com/yunhou/users/internal/util"
 )
 
 // googleOAuthClock is the wall clock used by the Google redirect + callback
@@ -37,6 +38,7 @@ func RegisterGoogleOAuthRoutes(engine gin.IRouter, svc *service.GoogleOAuthServi
 func (d *googleOAuthDeps) Redirect(c *gin.Context) {
 	appID := c.Query("app_id")
 	redirectURI := c.Query("redirect_uri")
+	clientState := c.Query("state")
 	if appID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "missing app_id"})
 		return
@@ -44,6 +46,12 @@ func (d *googleOAuthDeps) Redirect(c *gin.Context) {
 	if redirectURI == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "missing redirect_uri"})
 		return
+	}
+	if clientState != "" {
+		if err := util.ValidateClientState(clientState); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "invalid state"})
+			return
+		}
 	}
 
 	app, err := d.appRepo.FindByID(c.Request.Context(), appID)
@@ -73,8 +81,12 @@ func (d *googleOAuthDeps) Redirect(c *gin.Context) {
 		return
 	}
 
-	authorizeURL, err := d.svc.BuildAuthorizeURL(appID, cfg, callbackIdx, googleOAuthClock())
+	authorizeURL, err := d.svc.BuildAuthorizeURLWithClientState(appID, cfg, callbackIdx, clientState, googleOAuthClock())
 	if err != nil {
+		if errors.Is(err, util.ErrInvalidClientState) {
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "invalid state"})
+			return
+		}
 		log.Printf("google oauth redirect: build authorize url: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "failed to build authorize url"})
 		return
@@ -89,7 +101,7 @@ func (d *googleOAuthDeps) Callback(c *gin.Context) {
 		appID := c.Query("app_id")
 		state := c.Query("state")
 		if appID != "" && state != "" {
-			if idx, err := d.svc.VerifyCallbackState(state, appID, googleOAuthClock()); err == nil {
+			if idx, clientState, err := d.svc.VerifyCallbackStateWithClientState(state, appID, googleOAuthClock()); err == nil {
 				if app, err := d.appRepo.FindByID(c.Request.Context(), appID); err == nil && app != nil {
 					cfg, _, lerr := lookupGoogleConfig(app, "")
 					if lerr == nil && idx >= 0 && idx < len(cfg.CallbackURLs) {
@@ -97,6 +109,9 @@ func (d *googleOAuthDeps) Callback(c *gin.Context) {
 						frag.Set("error", upstreamErr)
 						if desc != "" {
 							frag.Set("error_description", desc)
+						}
+						if clientState != "" {
+							frag.Set("state", clientState)
 						}
 						c.Redirect(http.StatusFound, redirectWithFragment(cfg.CallbackURLs[idx], frag))
 						return
@@ -121,7 +136,7 @@ func (d *googleOAuthDeps) Callback(c *gin.Context) {
 		return
 	}
 
-	verifiedIdx, err := d.svc.VerifyCallbackState(state, appID, googleOAuthClock())
+	verifiedIdx, clientState, err := d.svc.VerifyCallbackStateWithClientState(state, appID, googleOAuthClock())
 	if err != nil {
 		log.Printf("google oauth callback: state verify: %v", err)
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "invalid state"})
@@ -152,7 +167,7 @@ func (d *googleOAuthDeps) Callback(c *gin.Context) {
 	redirectURI := cfg.CallbackURLs[verifiedIdx]
 	if !app.IsActive {
 		log.Printf("google oauth callback: app %q inactive", appID)
-		c.Redirect(http.StatusFound, redirectWithErrorFragment(redirectURI, "auth_failed", "app_disabled"))
+		c.Redirect(http.StatusFound, redirectWithErrorFragmentWithState(redirectURI, "auth_failed", "app_disabled", clientState))
 		return
 	}
 
@@ -160,7 +175,7 @@ func (d *googleOAuthDeps) Callback(c *gin.Context) {
 	if err != nil {
 		log.Printf("google oauth callback: exchange code: %v", err)
 		if errors.Is(err, service.ErrGoogleUpstream) {
-			c.Redirect(http.StatusFound, redirectWithErrorFragment(redirectURI, "auth_failed", "google_upstream"))
+			c.Redirect(http.StatusFound, redirectWithErrorFragmentWithState(redirectURI, "auth_failed", "google_upstream", clientState))
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "exchange code"})
@@ -171,7 +186,7 @@ func (d *googleOAuthDeps) Callback(c *gin.Context) {
 	if err != nil {
 		log.Printf("google oauth callback: fetch profile: %v", err)
 		if errors.Is(err, service.ErrGoogleUpstream) {
-			c.Redirect(http.StatusFound, redirectWithErrorFragment(redirectURI, "auth_failed", "google_upstream"))
+			c.Redirect(http.StatusFound, redirectWithErrorFragmentWithState(redirectURI, "auth_failed", "google_upstream", clientState))
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "fetch profile"})
@@ -185,14 +200,14 @@ func (d *googleOAuthDeps) Callback(c *gin.Context) {
 	if err != nil {
 		log.Printf("google oauth callback: auth login: %v", err)
 		if isExpectedAuthErr(err) {
-			c.Redirect(http.StatusFound, redirectWithErrorFragment(redirectURI, "auth_failed", authErrReason(err)))
+			c.Redirect(http.StatusFound, redirectWithErrorFragmentWithState(redirectURI, "auth_failed", authErrReason(err), clientState))
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "login failed"})
 		return
 	}
 
-	c.Redirect(http.StatusFound, buildCallbackRedirectURL(redirectURI, resp))
+	c.Redirect(http.StatusFound, buildCallbackRedirectURLWithState(redirectURI, resp, clientState))
 }
 
 // lookupGoogleConfig extracts the Google OAuth config from app.Config.

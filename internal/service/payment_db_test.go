@@ -353,7 +353,7 @@ func TestPaymentService_Paddle_TrialConvertsToEitherIntlPlan(t *testing.T) {
 	svc.SetPaddleClient(client)
 	svc.SetPaddlePrices(map[string]string{"monthly": "pri_monthly", "yearly": "pri_yearly"})
 	if _, err := db.ExecContext(ctx, `
-		UPDATE plans SET currency = 'USD', apps = '{intl-website,caksur-intl}'
+		UPDATE plans SET currency = 'USD', apps = '{intl-website,caksur-intl,manan-intl}'
 		WHERE id IN ('trial', 'monthly', 'yearly')
 	`); err != nil {
 		t.Fatalf("set international plan scope: %v", err)
@@ -393,7 +393,7 @@ func TestPaymentService_Paddle_TrialConvertsToEitherIntlPlan(t *testing.T) {
 			if paid.PlanID != tc.planID || !paid.AutoRenew {
 				t.Fatalf("subscription = %+v, want auto-renewing %s", paid, tc.planID)
 			}
-			for _, appID := range []string{"intl-website", "caksur-intl"} {
+			for _, appID := range []string{"intl-website", "caksur-intl", "manan-intl"} {
 				if !planSvc.CheckAppAccess(ctx, paid, appID) {
 					t.Errorf("%s subscription did not grant access to %s", tc.planID, appID)
 				}

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/yunhou/users/internal/model"
+	"github.com/yunhou/users/internal/util"
 )
 
 func newGitHubTestSecret() []byte { return []byte("test-oauth-state-secret-padding-bytes") }
@@ -625,4 +627,62 @@ func flipChar(s string) string {
 		b[0] = 'A'
 	}
 	return string(b)
+}
+
+func TestGitHubOAuthService_ClientState_RoundTripAndDualMode(t *testing.T) {
+	util.ClearSeenNonces()
+	t.Cleanup(util.ClearSeenNonces)
+
+	svc := NewGitHubOAuthService(string(newGitHubTestSecret()))
+	cfg := &model.GitHubOAuthConfig{
+		ClientID:     "Iv1.manan",
+		ClientSecret: "secret",
+		CallbackURLs: []string{"https://staging.yunhou.ai/auth/manan-bridge"},
+	}
+	now := time.Now()
+	clientState := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	t.Run("empty clientState issues v1 token", func(t *testing.T) {
+		u, err := svc.BuildAuthorizeURLWithClientState("manan-intl", cfg, 0, "", now)
+		if err != nil {
+			t.Fatalf("build: %v", err)
+		}
+		state := extractQueryValue(t, u, "state")
+		idx, cs, err := svc.VerifyCallbackStateWithClientState(state, "manan-intl", now.Add(time.Second))
+		if err != nil {
+			t.Fatalf("verify: %v", err)
+		}
+		if idx != 0 || cs != "" {
+			t.Errorf("got (%d, %q), want (0, \"\")", idx, cs)
+		}
+	})
+
+	t.Run("non-empty clientState issues v2 token and prevents replay", func(t *testing.T) {
+		u, err := svc.BuildAuthorizeURLWithClientState("manan-intl", cfg, 0, clientState, now)
+		if err != nil {
+			t.Fatalf("build: %v", err)
+		}
+		state := extractQueryValue(t, u, "state")
+		if state == clientState {
+			t.Fatal("upstream state must be server-signed, not raw clientState")
+		}
+		idx, cs, err := svc.VerifyCallbackStateWithClientState(state, "manan-intl", now.Add(time.Second))
+		if err != nil {
+			t.Fatalf("verify: %v", err)
+		}
+		if idx != 0 || cs != clientState {
+			t.Errorf("got (%d, %q), want (0, %q)", idx, cs, clientState)
+		}
+		if _, _, err := svc.VerifyCallbackStateWithClientState(state, "manan-intl", now.Add(time.Second)); !errors.Is(err, util.ErrInvalidState) {
+			t.Errorf("replay err = %v, want util.ErrInvalidState", err)
+		}
+	})
+
+	t.Run("invalid clientState returns util.ErrInvalidClientState", func(t *testing.T) {
+		for _, bad := range []string{"bad&state", "bad#state", strings.Repeat("a", 129)} {
+			if _, err := svc.BuildAuthorizeURLWithClientState("manan-intl", cfg, 0, bad, now); !errors.Is(err, util.ErrInvalidClientState) {
+				t.Errorf("bad=%q: err = %v, want util.ErrInvalidClientState", bad, err)
+			}
+		}
+	})
 }

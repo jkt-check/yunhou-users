@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -1131,6 +1132,244 @@ func TestValidateAppConfig_GitHubBranch(t *testing.T) {
 			}
 			if !tc.ok && err == nil {
 				t.Error("expected err")
+			}
+		})
+	}
+}
+
+// =========================================================================
+// Optional client state passthrough tests (Manan / RFC 3986 unreserved state)
+// =========================================================================
+
+func TestGitHubOAuth_Redirect_ClientStateValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	installFixedClock(t)
+	cbURL := "https://staging.yunhou.ai/auth/manan-bridge"
+	app := ghAppWithOAuth(cbURL)
+	app.AppID = "manan-intl"
+	appRepo := &stubAppLoader{app: app}
+	svc := service.NewGitHubOAuthService(ghTestSecret)
+	engine := gin.New()
+	RegisterGitHubOAuthRoutes(engine.Group("/auth/github"), svc, appRepo, &stubAuthSvc{}, tokenSvcStub{})
+
+	t.Run("valid 64-hex client state encoded into server state", func(t *testing.T) {
+		clientState := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		req := httptest.NewRequest(http.MethodGet,
+			"/auth/github/redirect?app_id=manan-intl&redirect_uri="+url.QueryEscape(cbURL)+"&state="+clientState, nil)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+
+		if w.Code != http.StatusFound {
+			t.Fatalf("status = %d, want 302; body = %s", w.Code, w.Body.String())
+		}
+		parsed, err := url.Parse(w.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("parse Location: %v", err)
+		}
+		serverState := parsed.Query().Get("state")
+		if serverState == "" || serverState == clientState {
+			t.Fatalf("upstream state = %q, must be non-empty server HMAC token distinct from clientState", serverState)
+		}
+		idx, gotCS, err := svc.VerifyCallbackStateWithClientState(serverState, "manan-intl", fixedTestClock())
+		if err != nil || idx != 0 || gotCS != clientState {
+			t.Errorf("verify = (%d, %q, %v), want (0, %q, nil)", idx, gotCS, err, clientState)
+		}
+	})
+
+	t.Run("absent client state issues v1 state", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet,
+			"/auth/github/redirect?app_id=manan-intl&redirect_uri="+url.QueryEscape(cbURL), nil)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+
+		if w.Code != http.StatusFound {
+			t.Fatalf("status = %d, want 302", w.Code)
+		}
+		parsed, _ := url.Parse(w.Header().Get("Location"))
+		idx, gotCS, err := svc.VerifyCallbackStateWithClientState(parsed.Query().Get("state"), "manan-intl", fixedTestClock())
+		if err != nil || idx != 0 || gotCS != "" {
+			t.Errorf("verify = (%d, %q, %v), want (0, \"\", nil)", idx, gotCS, err)
+		}
+	})
+
+	t.Run("invalid client state returns 400 JSON without redirecting", func(t *testing.T) {
+		for _, bad := range []string{
+			strings.Repeat("a", 129),
+			"bad space",
+			"bad\nline",
+			"bad&token=1",
+			"bad#frag",
+			"bad=val",
+			"非ASCII",
+		} {
+			req := httptest.NewRequest(http.MethodGet,
+				"/auth/github/redirect?app_id=manan-intl&redirect_uri="+url.QueryEscape(cbURL)+"&state="+url.QueryEscape(bad), nil)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("bad=%q: status = %d, want 400; body = %s", bad, w.Code, w.Body.String())
+			}
+			if loc := w.Header().Get("Location"); loc != "" {
+				t.Errorf("bad=%q: unexpected Location header %q", bad, loc)
+			}
+		}
+	})
+}
+
+func TestGitHubOAuth_Callback_ClientStateDualMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	installFixedClock(t)
+
+	cbURL := "https://staging.yunhou.ai/auth/manan-bridge"
+	clientState := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+	newUpstream := func(t *testing.T) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/login/oauth/access_token":
+				json.NewEncoder(w).Encode(map[string]any{"access_token": "gho_manan", "token_type": "bearer"})
+			case "/user":
+				fmt.Fprintf(w, `{"id": 101, "login": "mananuser", "name": "Manan"}`)
+			case "/user/emails":
+				fmt.Fprintf(w, `[{"email": "manan@example.com", "primary": true, "verified": true}]`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	issueViaRedirect := func(t *testing.T, engine *gin.Engine, cs string) string {
+		t.Helper()
+		q := "/auth/github/redirect?app_id=manan-intl&redirect_uri=" + url.QueryEscape(cbURL)
+		if cs != "" {
+			q += "&state=" + url.QueryEscape(cs)
+		}
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, q, nil))
+		if w.Code != http.StatusFound {
+			t.Fatalf("redirect status = %d, want 302; body = %s", w.Code, w.Body.String())
+		}
+		parsed, _ := url.Parse(w.Header().Get("Location"))
+		return parsed.Query().Get("state")
+	}
+
+	for _, tc := range []struct {
+		name        string
+		clientState string
+	}{
+		{"without client state", ""},
+		{"with 64-hex client state", clientState},
+	} {
+		t.Run("happy path "+tc.name, func(t *testing.T) {
+			upstream := newUpstream(t)
+			app := ghAppWithOAuth(cbURL)
+			app.AppID = "manan-intl"
+			svc := service.NewGitHubOAuthService(ghTestSecret)
+			svc.SetAccessTokenURL(upstream.URL + "/login/oauth/access_token")
+			svc.SetUserURL(upstream.URL + "/user")
+			svc.SetEmailsURL(upstream.URL + "/user/emails")
+			authSvc := &stubAuthSvc{
+				loginResp: &service.LoginResponse{
+					AccessToken:  "yunhou-acc",
+					RefreshToken: "yunhou-ref",
+					User:         service.UserInfo{ID: "u-manan"},
+					Subscription: &service.SubscriptionInfo{PlanID: "trial", HasAccess: true},
+				},
+			}
+			engine := gin.New()
+			RegisterGitHubOAuthRoutes(engine.Group("/auth/github"), svc, &stubAppLoader{app: app}, authSvc, tokenSvcStub{})
+
+			serverState := issueViaRedirect(t, engine, tc.clientState)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/auth/github/callback?app_id=manan-intl&code=abc&state="+serverState, nil))
+
+			if w.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302; body = %s", w.Code, w.Body.String())
+			}
+			parsed, _ := url.Parse(w.Header().Get("Location"))
+			frag, _ := url.ParseQuery(parsed.Fragment)
+			if frag.Get("token") != "yunhou-acc" {
+				t.Errorf("missing token in fragment: %v", frag)
+			}
+			if tc.clientState == "" {
+				if frag.Has("state") {
+					t.Errorf("fragment must not contain state key when omitted: %q", parsed.Fragment)
+				}
+			} else {
+				if frag.Get("state") != tc.clientState {
+					t.Errorf("fragment state = %q, want %q", frag.Get("state"), tc.clientState)
+				}
+				if frag.Get("state") == serverState {
+					t.Error("fragment leaked server HMAC state")
+				}
+			}
+		})
+
+		t.Run("upstream error "+tc.name, func(t *testing.T) {
+			app := ghAppWithOAuth(cbURL)
+			app.AppID = "manan-intl"
+			svc := service.NewGitHubOAuthService(ghTestSecret)
+			engine := gin.New()
+			RegisterGitHubOAuthRoutes(engine.Group("/auth/github"), svc, &stubAppLoader{app: app}, &stubAuthSvc{}, tokenSvcStub{})
+
+			serverState := issueViaRedirect(t, engine, tc.clientState)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/auth/github/callback?error=access_denied&error_description=cancelled&app_id=manan-intl&state="+serverState, nil))
+
+			if w.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302", w.Code)
+			}
+			parsed, _ := url.Parse(w.Header().Get("Location"))
+			frag, _ := url.ParseQuery(parsed.Fragment)
+			if frag.Get("error") != "access_denied" {
+				t.Errorf("error = %q, want access_denied", frag.Get("error"))
+			}
+			if tc.clientState == "" {
+				if frag.Has("state") {
+					t.Errorf("unexpected state key: %q", parsed.Fragment)
+				}
+			} else if frag.Get("state") != tc.clientState || frag.Get("state") == serverState {
+				t.Errorf("state = %q, want %q (not serverState)", frag.Get("state"), tc.clientState)
+			}
+		})
+
+		t.Run("isExpectedAuthErr "+tc.name, func(t *testing.T) {
+			upstream := newUpstream(t)
+			app := ghAppWithOAuth(cbURL)
+			app.AppID = "manan-intl"
+			svc := service.NewGitHubOAuthService(ghTestSecret)
+			svc.SetAccessTokenURL(upstream.URL + "/login/oauth/access_token")
+			svc.SetUserURL(upstream.URL + "/user")
+			svc.SetEmailsURL(upstream.URL + "/user/emails")
+			engine := gin.New()
+			RegisterGitHubOAuthRoutes(engine.Group("/auth/github"), svc, &stubAppLoader{app: app}, &stubAuthSvc{loginErr: service.ErrUserSuspended}, tokenSvcStub{})
+
+			serverState := issueViaRedirect(t, engine, tc.clientState)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/auth/github/callback?app_id=manan-intl&code=abc&state="+serverState, nil))
+
+			if w.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302", w.Code)
+			}
+			parsed, _ := url.Parse(w.Header().Get("Location"))
+			frag, _ := url.ParseQuery(parsed.Fragment)
+			if frag.Get("error") != "auth_failed" || frag.Get("reason") != "user_suspended" {
+				t.Errorf("unexpected error fragment: %v", frag)
+			}
+			if tc.clientState == "" {
+				if frag.Has("state") {
+					t.Errorf("unexpected state key: %q", parsed.Fragment)
+				}
+			} else if frag.Get("state") != tc.clientState || frag.Get("state") == serverState {
+				t.Errorf("state = %q, want %q (not serverState)", frag.Get("state"), tc.clientState)
 			}
 		})
 	}

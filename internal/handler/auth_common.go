@@ -12,15 +12,28 @@ import (
 //
 //	https://bff.example.com/auth/callback#token=<access>&refresh_token=<refresh>&user_id=<uuid>&has_access=<bool>
 //
-// Shared between /auth/github/callback and /auth/wechat/callback (and any
-// future OAuth callback) so the BFF's fragment contract has one
+// Shared between /auth/github/callback, /auth/google/callback, and
+// /auth/wechat/callback so the BFF's fragment contract has one
 // canonical implementation.
 func buildCallbackRedirectURL(base string, resp *service.LoginResponse) string {
+	return buildCallbackRedirectURLWithState(base, resp, "")
+}
+
+// buildCallbackRedirectURLWithState is like buildCallbackRedirectURL,
+// additionally setting state=<clientState> in the URL fragment when
+// clientState is non-empty (and omitting the state key entirely when empty).
+func buildCallbackRedirectURLWithState(base string, resp *service.LoginResponse, clientState string) string {
 	u, err := url.Parse(base)
 	if err != nil {
 		return base
 	}
 	if resp == nil {
+		if clientState != "" {
+			frag := url.Values{}
+			frag.Set("state", clientState)
+			u.Fragment = frag.Encode()
+			return u.String()
+		}
 		// Empty response — still emit the # marker so the BFF's
 		// client-side handler can route on "is there a token".
 		s := u.String()
@@ -42,6 +55,9 @@ func buildCallbackRedirectURL(base string, resp *service.LoginResponse) string {
 		} else {
 			fragment.Set("has_access", "false")
 		}
+	}
+	if clientState != "" {
+		fragment.Set("state", clientState)
 	}
 	u.Fragment = fragment.Encode()
 	return u.String()
@@ -97,8 +113,17 @@ func redirectWithQuery(base string, params url.Values) string {
 // `target.Fragment = frag.Encode()` instead because its error vocabulary
 // diverges.
 func redirectWithErrorFragment(base, errCode, reason string) string {
+	return redirectWithErrorFragmentWithState(base, errCode, reason, "")
+}
+
+// redirectWithErrorFragmentWithState builds an error fragment and appends
+// state=<clientState> when clientState is non-empty (omitting state when empty).
+func redirectWithErrorFragmentWithState(base, errCode, reason, clientState string) string {
 	frag := url.Values{}
 	frag.Set("error", errCode)
 	frag.Set("reason", reason)
+	if clientState != "" {
+		frag.Set("state", clientState)
+	}
 	return redirectWithFragment(base, frag)
 }

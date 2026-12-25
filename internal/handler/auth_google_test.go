@@ -665,3 +665,321 @@ func TestValidateGoogleOAuthConfig(t *testing.T) {
 		})
 	}
 }
+
+// =========================================================================
+// Optional client state passthrough tests (Manan / RFC 3986 unreserved state)
+// =========================================================================
+
+func TestGoogleOAuth_Redirect_ClientStateValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	util.ClearSeenNonces()
+	t.Cleanup(util.ClearSeenNonces)
+
+	now := time.Now()
+	installGoogleFixedClock(t, now)
+	cbURL := "https://staging.yunhou.ai/auth/manan-bridge/google"
+	app := googleAppWithOAuth(cbURL)
+	app.AppID = "manan-intl"
+	svc := service.NewGoogleOAuthService(googleTestSecret)
+	engine := gin.New()
+	RegisterGoogleOAuthRoutes(engine.Group("/auth/google"), svc, &stubAppLoader{app: app}, &googleStubAuthSvc{})
+
+	t.Run("valid 64-hex client state encoded into server state", func(t *testing.T) {
+		clientState := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		req := httptest.NewRequest(http.MethodGet,
+			"/auth/google/redirect?app_id=manan-intl&redirect_uri="+url.QueryEscape(cbURL)+"&state="+clientState, nil)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+
+		if w.Code != http.StatusFound {
+			t.Fatalf("status = %d, want 302; body = %s", w.Code, w.Body.String())
+		}
+		parsed, err := url.Parse(w.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("parse Location: %v", err)
+		}
+		serverState := parsed.Query().Get("state")
+		if serverState == "" || serverState == clientState {
+			t.Fatalf("upstream state = %q, must be non-empty server HMAC token distinct from clientState", serverState)
+		}
+		idx, gotCS, err := svc.VerifyCallbackStateWithClientState(serverState, "manan-intl", now)
+		if err != nil || idx != 0 || gotCS != clientState {
+			t.Errorf("verify = (%d, %q, %v), want (0, %q, nil)", idx, gotCS, err, clientState)
+		}
+	})
+
+	t.Run("absent client state issues v1 state", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet,
+			"/auth/google/redirect?app_id=manan-intl&redirect_uri="+url.QueryEscape(cbURL), nil)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+
+		if w.Code != http.StatusFound {
+			t.Fatalf("status = %d, want 302", w.Code)
+		}
+		parsed, _ := url.Parse(w.Header().Get("Location"))
+		idx, gotCS, err := svc.VerifyCallbackStateWithClientState(parsed.Query().Get("state"), "manan-intl", now)
+		if err != nil || idx != 0 || gotCS != "" {
+			t.Errorf("verify = (%d, %q, %v), want (0, \"\", nil)", idx, gotCS, err)
+		}
+	})
+
+	t.Run("invalid client state returns 400 JSON without redirecting", func(t *testing.T) {
+		for _, bad := range []string{
+			strings.Repeat("a", 129),
+			"bad space",
+			"bad\nline",
+			"bad&token=1",
+			"bad#frag",
+			"bad=val",
+			"非ASCII",
+		} {
+			req := httptest.NewRequest(http.MethodGet,
+				"/auth/google/redirect?app_id=manan-intl&redirect_uri="+url.QueryEscape(cbURL)+"&state="+url.QueryEscape(bad), nil)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("bad=%q: status = %d, want 400; body = %s", bad, w.Code, w.Body.String())
+			}
+			if loc := w.Header().Get("Location"); loc != "" {
+				t.Errorf("bad=%q: unexpected Location header %q", bad, loc)
+			}
+		}
+	})
+}
+
+func TestGoogleOAuth_Callback_ClientStateDualMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	util.ClearSeenNonces()
+	t.Cleanup(util.ClearSeenNonces)
+
+	now := time.Now()
+	installGoogleFixedClock(t, now)
+	cbURL := "https://staging.yunhou.ai/auth/manan-bridge/google"
+	clientState := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	issueState := func(t *testing.T, svc *service.GoogleOAuthService, cs string) string {
+		t.Helper()
+		cfg := &model.GoogleOAuthConfig{
+			ClientID:     "123.apps.googleusercontent.com",
+			ClientSecret: "GOCSPX-handler-secret",
+			CallbackURLs: []string{cbURL},
+		}
+		u, err := svc.BuildAuthorizeURLWithClientState("manan-intl", cfg, 0, cs, now)
+		if err != nil {
+			t.Fatalf("issue state: %v", err)
+		}
+		parsed, _ := url.Parse(u)
+		return parsed.Query().Get("state")
+	}
+
+	assertFragmentState := func(t *testing.T, loc, wantClientState, serverState string) url.Values {
+		t.Helper()
+		parsed, err := url.Parse(loc)
+		if err != nil {
+			t.Fatalf("parse Location %q: %v", loc, err)
+		}
+		frag, err := url.ParseQuery(parsed.Fragment)
+		if err != nil {
+			t.Fatalf("parse fragment %q: %v", parsed.Fragment, err)
+		}
+		if wantClientState == "" {
+			if frag.Has("state") {
+				t.Errorf("fragment must not contain state key when omitted: %q", parsed.Fragment)
+			}
+		} else {
+			if frag.Get("state") != wantClientState {
+				t.Errorf("fragment state = %q, want %q", frag.Get("state"), wantClientState)
+			}
+			if frag.Get("state") == serverState {
+				t.Error("fragment leaked server HMAC state")
+			}
+		}
+		return frag
+	}
+
+	for _, tc := range []struct {
+		name        string
+		clientState string
+	}{
+		{"without client state", ""},
+		{"with 64-hex client state", clientState},
+	} {
+		t.Run("happy path "+tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/token" {
+					w.Write([]byte(`{"access_token":"ya29.manan","token_type":"Bearer"}`))
+					return
+				}
+				w.Write([]byte(`{"sub":"9001","name":"Manan","email":"m@example.com","email_verified":true}`))
+			}))
+			defer upstream.Close()
+
+			app := googleAppWithOAuth(cbURL)
+			app.AppID = "manan-intl"
+			svc := service.NewGoogleOAuthService(googleTestSecret)
+			svc.SetAccessTokenURL(upstream.URL + "/token")
+			svc.SetUserInfoURL(upstream.URL + "/userinfo")
+			authSvc := &googleStubAuthSvc{
+				loginResp: &service.LoginResponse{
+					AccessToken:  "yunhou-acc",
+					RefreshToken: "yunhou-ref",
+					User:         service.UserInfo{ID: "u-1"},
+					Subscription: &service.SubscriptionInfo{PlanID: "trial", HasAccess: true},
+				},
+			}
+			engine := gin.New()
+			RegisterGoogleOAuthRoutes(engine.Group("/auth/google"), svc, &stubAppLoader{app: app}, authSvc)
+
+			serverState := issueState(t, svc, tc.clientState)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/auth/google/callback?app_id=manan-intl&code=abc&state="+serverState, nil))
+
+			if w.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302; body = %s", w.Code, w.Body.String())
+			}
+			frag := assertFragmentState(t, w.Header().Get("Location"), tc.clientState, serverState)
+			if frag.Get("token") != "yunhou-acc" {
+				t.Errorf("missing token in fragment: %v", frag)
+			}
+		})
+
+		t.Run("upstream error "+tc.name, func(t *testing.T) {
+			app := googleAppWithOAuth(cbURL)
+			app.AppID = "manan-intl"
+			svc := service.NewGoogleOAuthService(googleTestSecret)
+			engine := gin.New()
+			RegisterGoogleOAuthRoutes(engine.Group("/auth/google"), svc, &stubAppLoader{app: app}, &googleStubAuthSvc{})
+
+			serverState := issueState(t, svc, tc.clientState)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/auth/google/callback?error=access_denied&error_description=cancelled&app_id=manan-intl&state="+serverState, nil))
+
+			if w.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302", w.Code)
+			}
+			frag := assertFragmentState(t, w.Header().Get("Location"), tc.clientState, serverState)
+			if frag.Get("error") != "access_denied" {
+				t.Errorf("error = %q, want access_denied", frag.Get("error"))
+			}
+		})
+
+		t.Run("app_disabled "+tc.name, func(t *testing.T) {
+			app := googleAppWithOAuth(cbURL)
+			app.AppID = "manan-intl"
+			app.IsActive = false
+			svc := service.NewGoogleOAuthService(googleTestSecret)
+			engine := gin.New()
+			RegisterGoogleOAuthRoutes(engine.Group("/auth/google"), svc, &stubAppLoader{app: app}, &googleStubAuthSvc{})
+
+			serverState := issueState(t, svc, tc.clientState)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/auth/google/callback?app_id=manan-intl&code=abc&state="+serverState, nil))
+
+			if w.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302", w.Code)
+			}
+			frag := assertFragmentState(t, w.Header().Get("Location"), tc.clientState, serverState)
+			if frag.Get("error") != "auth_failed" || frag.Get("reason") != "app_disabled" {
+				t.Errorf("unexpected fragment: %v", frag)
+			}
+		})
+
+		t.Run("ExchangeCode google_upstream "+tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				w.Write([]byte(`{"error":"invalid_grant"}`))
+			}))
+			defer upstream.Close()
+
+			app := googleAppWithOAuth(cbURL)
+			app.AppID = "manan-intl"
+			svc := service.NewGoogleOAuthService(googleTestSecret)
+			svc.SetAccessTokenURL(upstream.URL)
+			engine := gin.New()
+			RegisterGoogleOAuthRoutes(engine.Group("/auth/google"), svc, &stubAppLoader{app: app}, &googleStubAuthSvc{})
+
+			serverState := issueState(t, svc, tc.clientState)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/auth/google/callback?app_id=manan-intl&code=abc&state="+serverState, nil))
+
+			if w.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302", w.Code)
+			}
+			frag := assertFragmentState(t, w.Header().Get("Location"), tc.clientState, serverState)
+			if frag.Get("error") != "auth_failed" || frag.Get("reason") != "google_upstream" {
+				t.Errorf("unexpected fragment: %v", frag)
+			}
+		})
+
+		t.Run("FetchGoogleProfile google_upstream "+tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					w.Write([]byte(`{"access_token":"ya29.tok"}`))
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer upstream.Close()
+
+			app := googleAppWithOAuth(cbURL)
+			app.AppID = "manan-intl"
+			svc := service.NewGoogleOAuthService(googleTestSecret)
+			svc.SetAccessTokenURL(upstream.URL + "/token")
+			svc.SetUserInfoURL(upstream.URL + "/userinfo")
+			engine := gin.New()
+			RegisterGoogleOAuthRoutes(engine.Group("/auth/google"), svc, &stubAppLoader{app: app}, &googleStubAuthSvc{})
+
+			serverState := issueState(t, svc, tc.clientState)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/auth/google/callback?app_id=manan-intl&code=abc&state="+serverState, nil))
+
+			if w.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302", w.Code)
+			}
+			frag := assertFragmentState(t, w.Header().Get("Location"), tc.clientState, serverState)
+			if frag.Get("error") != "auth_failed" || frag.Get("reason") != "google_upstream" {
+				t.Errorf("unexpected fragment: %v", frag)
+			}
+		})
+
+		t.Run("isExpectedAuthErr "+tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					w.Write([]byte(`{"access_token":"ya29.tok"}`))
+					return
+				}
+				w.Write([]byte(`{"sub":"9001","email":"m@example.com","email_verified":true}`))
+			}))
+			defer upstream.Close()
+
+			app := googleAppWithOAuth(cbURL)
+			app.AppID = "manan-intl"
+			svc := service.NewGoogleOAuthService(googleTestSecret)
+			svc.SetAccessTokenURL(upstream.URL + "/token")
+			svc.SetUserInfoURL(upstream.URL + "/userinfo")
+			engine := gin.New()
+			RegisterGoogleOAuthRoutes(engine.Group("/auth/google"), svc, &stubAppLoader{app: app}, &googleStubAuthSvc{loginErr: service.ErrUserSuspended})
+
+			serverState := issueState(t, svc, tc.clientState)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+				"/auth/google/callback?app_id=manan-intl&code=abc&state="+serverState, nil))
+
+			if w.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302", w.Code)
+			}
+			frag := assertFragmentState(t, w.Header().Get("Location"), tc.clientState, serverState)
+			if frag.Get("error") != "auth_failed" || frag.Get("reason") != "user_suspended" {
+				t.Errorf("unexpected fragment: %v", frag)
+			}
+		})
+	}
+}

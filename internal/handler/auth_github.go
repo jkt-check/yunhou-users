@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/yunhou/users/internal/model"
 	"github.com/yunhou/users/internal/service"
+	"github.com/yunhou/users/internal/util"
 )
 
 // githubOAuthClock is the wall clock used by the redirect + callback
@@ -55,6 +56,7 @@ func RegisterGitHubOAuthRoutes(engine gin.IRouter, svc *service.GitHubOAuthServi
 func (d *githubOAuthDeps) Redirect(c *gin.Context) {
 	appID := c.Query("app_id")
 	redirectURI := c.Query("redirect_uri")
+	clientState := c.Query("state")
 	if appID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "missing app_id"})
 		return
@@ -62,6 +64,12 @@ func (d *githubOAuthDeps) Redirect(c *gin.Context) {
 	if redirectURI == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "missing redirect_uri"})
 		return
+	}
+	if clientState != "" {
+		if err := util.ValidateClientState(clientState); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "invalid state"})
+			return
+		}
 	}
 
 	app, err := d.appRepo.FindByID(c.Request.Context(), appID)
@@ -97,8 +105,12 @@ func (d *githubOAuthDeps) Redirect(c *gin.Context) {
 		return
 	}
 
-	authorizeURL, err := d.svc.BuildAuthorizeURL(appID, cfg, callbackIdx, githubOAuthClock())
+	authorizeURL, err := d.svc.BuildAuthorizeURLWithClientState(appID, cfg, callbackIdx, clientState, githubOAuthClock())
 	if err != nil {
+		if errors.Is(err, util.ErrInvalidClientState) {
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "invalid state"})
+			return
+		}
 		log.Printf("github oauth redirect: build authorize url: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "message": "failed to build authorize url"})
 		return
@@ -134,7 +146,7 @@ func (d *githubOAuthDeps) Callback(c *gin.Context) {
 		appID := c.Query("app_id")
 		state := c.Query("state")
 		if appID != "" && state != "" {
-			if idx, err := d.svc.VerifyCallbackState(state, appID, githubOAuthClock()); err == nil {
+			if idx, clientState, err := d.svc.VerifyCallbackStateWithClientState(state, appID, githubOAuthClock()); err == nil {
 				if app, err := d.appRepo.FindByID(c.Request.Context(), appID); err == nil && app != nil {
 					cfg, _, lerr := lookupGitHubConfig(app, "")
 					if lerr == nil && idx >= 0 && idx < len(cfg.CallbackURLs) {
@@ -142,6 +154,9 @@ func (d *githubOAuthDeps) Callback(c *gin.Context) {
 						frag.Set("error", ghErr)
 						if desc != "" {
 							frag.Set("error_description", desc)
+						}
+						if clientState != "" {
+							frag.Set("state", clientState)
 						}
 						target, perr := url.Parse(cfg.CallbackURLs[idx])
 						if perr == nil {
@@ -179,7 +194,7 @@ func (d *githubOAuthDeps) Callback(c *gin.Context) {
 	// Verify state BEFORE we touch the database or upstream. State
 	// validation is cheap and tells us whether this is even a
 	// legitimate callback.
-	verifiedIdx, err := d.svc.VerifyCallbackState(state, appID, githubOAuthClock())
+	verifiedIdx, clientState, err := d.svc.VerifyCallbackStateWithClientState(state, appID, githubOAuthClock())
 	if err != nil {
 		log.Printf("github oauth callback: state verify: %v", err)
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": "invalid state"})
@@ -242,6 +257,9 @@ func (d *githubOAuthDeps) Callback(c *gin.Context) {
 			frag := url.Values{}
 			frag.Set("error", "auth_failed")
 			frag.Set("reason", authErrReason(err))
+			if clientState != "" {
+				frag.Set("state", clientState)
+			}
 			if target, perr := url.Parse(redirectURI); perr == nil {
 				target.Fragment = frag.Encode()
 				c.Redirect(http.StatusFound, target.String())
@@ -254,7 +272,7 @@ func (d *githubOAuthDeps) Callback(c *gin.Context) {
 		return
 	}
 
-	c.Redirect(http.StatusFound, buildCallbackRedirectURL(redirectURI, resp))
+	c.Redirect(http.StatusFound, buildCallbackRedirectURLWithState(redirectURI, resp, clientState))
 }
 
 // lookupGitHubConfig extracts the GitHub OAuth config from app.Config.

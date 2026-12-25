@@ -133,6 +133,13 @@ var ErrGitHubUpstream = errors.New("github oauth upstream error")
 // callbackIndex is the index of the chosen callback URL inside cfg.CallbackURLs.
 // now is injectable for tests.
 func (s *GitHubOAuthService) BuildAuthorizeURL(appID string, cfg *model.GitHubOAuthConfig, callbackIndex int, now time.Time) (string, error) {
+	return s.BuildAuthorizeURLWithClientState(appID, cfg, callbackIndex, "", now)
+}
+
+// BuildAuthorizeURLWithClientState is like BuildAuthorizeURL, optionally
+// embedding a validated caller-supplied clientState into a v2 state token.
+// Empty clientState preserves the legacy 60-byte v1 state format.
+func (s *GitHubOAuthService) BuildAuthorizeURLWithClientState(appID string, cfg *model.GitHubOAuthConfig, callbackIndex int, clientState string, now time.Time) (string, error) {
 	if cfg == nil {
 		return "", ErrGitHubNotConfigured
 	}
@@ -144,7 +151,7 @@ func (s *GitHubOAuthService) BuildAuthorizeURL(appID string, cfg *model.GitHubOA
 	}
 	redirectURI := cfg.CallbackURLs[callbackIndex]
 
-	state, err := util.IssueOAuthState(s.stateSecret, appID, callbackIndex, now)
+	state, err := util.IssueOAuthStateWithClientState(s.stateSecret, appID, callbackIndex, clientState, now)
 	if err != nil {
 		return "", fmt.Errorf("issue state: %w", err)
 	}
@@ -164,6 +171,12 @@ func (s *GitHubOAuthService) BuildAuthorizeURL(appID string, cfg *model.GitHubOA
 // matching URL from cfg.CallbackURLs and confirm it equals redirect_uri.
 func (s *GitHubOAuthService) VerifyCallbackState(state, expectedAppID string, now time.Time) (callbackIndex int, err error) {
 	return util.VerifyOAuthState(s.stateSecret, state, expectedAppID, now)
+}
+
+// VerifyCallbackStateWithClientState verifies both v1 (clientState == "")
+// and v2 (non-empty clientState) GitHub callback state tokens.
+func (s *GitHubOAuthService) VerifyCallbackStateWithClientState(state, expectedAppID string, now time.Time) (callbackIndex int, clientState string, err error) {
+	return util.VerifyOAuthStateWithClientState(s.stateSecret, state, expectedAppID, now)
 }
 
 // ExchangeCode trades the auth code GitHub returned for an access token.

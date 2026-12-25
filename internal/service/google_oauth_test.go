@@ -532,3 +532,86 @@ func TestGoogleOAuthService_CrossProviderStateRejected(t *testing.T) {
 		t.Errorf("github VerifyCallbackState accepted google state: err = %v, want util.ErrInvalidState", err)
 	}
 }
+
+func TestGoogleOAuthService_ClientState_RoundTripAndCrossProviderIsolation(t *testing.T) {
+	util.ClearSeenNonces()
+	t.Cleanup(util.ClearSeenNonces)
+
+	secret := newGoogleTestSecret()
+	ghSvc := NewGitHubOAuthService(secret)
+	googleSvc := NewGoogleOAuthService(secret)
+	now := time.Now()
+	clientState := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	googleCfg := &model.GoogleOAuthConfig{
+		ClientID:     "gg-cid",
+		ClientSecret: "gg-sec",
+		CallbackURLs: []string{"https://staging.yunhou.ai/auth/manan-bridge/google"},
+	}
+	ghCfg := &model.GitHubOAuthConfig{
+		ClientID:     "gh-cid",
+		ClientSecret: "gh-sec",
+		CallbackURLs: []string{"https://staging.yunhou.ai/auth/manan-bridge"},
+	}
+
+	t.Run("empty clientState emits v1 and verifies empty", func(t *testing.T) {
+		u, err := googleSvc.BuildAuthorizeURLWithClientState("manan-intl", googleCfg, 0, "", now)
+		if err != nil {
+			t.Fatalf("build: %v", err)
+		}
+		parsed, _ := url.Parse(u)
+		idx, cs, err := googleSvc.VerifyCallbackStateWithClientState(parsed.Query().Get("state"), "manan-intl", now)
+		if err != nil || idx != 0 || cs != "" {
+			t.Fatalf("verify = (%d, %q, %v), want (0, \"\", nil)", idx, cs, err)
+		}
+	})
+
+	t.Run("non-empty clientState round-trips and rejects replay", func(t *testing.T) {
+		u, err := googleSvc.BuildAuthorizeURLWithClientState("manan-intl", googleCfg, 0, clientState, now)
+		if err != nil {
+			t.Fatalf("build: %v", err)
+		}
+		parsed, _ := url.Parse(u)
+		state := parsed.Query().Get("state")
+		if state == clientState {
+			t.Fatal("upstream state must be server-signed, not raw clientState")
+		}
+		idx, cs, err := googleSvc.VerifyCallbackStateWithClientState(state, "manan-intl", now)
+		if err != nil || idx != 0 || cs != clientState {
+			t.Fatalf("verify = (%d, %q, %v), want (0, %q, nil)", idx, cs, err, clientState)
+		}
+		if _, _, err := googleSvc.VerifyCallbackStateWithClientState(state, "manan-intl", now); !errors.Is(err, util.ErrInvalidState) {
+			t.Errorf("replay err = %v, want util.ErrInvalidState", err)
+		}
+	})
+
+	t.Run("invalid clientState returns util.ErrInvalidClientState", func(t *testing.T) {
+		for _, bad := range []string{"bad state", "a=b", strings.Repeat("x", 129)} {
+			if _, err := googleSvc.BuildAuthorizeURLWithClientState("manan-intl", googleCfg, 0, bad, now); !errors.Is(err, util.ErrInvalidClientState) {
+				t.Errorf("bad=%q: err = %v, want util.ErrInvalidClientState", bad, err)
+			}
+		}
+	})
+
+	t.Run("cross-provider v2 states are mutually rejected", func(t *testing.T) {
+		ghURL, err := ghSvc.BuildAuthorizeURLWithClientState("manan-intl", ghCfg, 0, clientState, now)
+		if err != nil {
+			t.Fatalf("build github url: %v", err)
+		}
+		ghParsed, _ := url.Parse(ghURL)
+		ghState := ghParsed.Query().Get("state")
+		if _, _, err := googleSvc.VerifyCallbackStateWithClientState(ghState, "manan-intl", now); !errors.Is(err, util.ErrInvalidState) {
+			t.Errorf("google accepted github v2 state: err = %v, want util.ErrInvalidState", err)
+		}
+
+		ggURL, err := googleSvc.BuildAuthorizeURLWithClientState("manan-intl", googleCfg, 0, clientState, now)
+		if err != nil {
+			t.Fatalf("build google url: %v", err)
+		}
+		ggParsed, _ := url.Parse(ggURL)
+		ggState := ggParsed.Query().Get("state")
+		if _, _, err := ghSvc.VerifyCallbackStateWithClientState(ggState, "manan-intl", now); !errors.Is(err, util.ErrInvalidState) {
+			t.Errorf("github accepted google v2 state: err = %v, want util.ErrInvalidState", err)
+		}
+	})
+}

@@ -104,6 +104,13 @@ func googleStateAppBinding(appID string) string {
 // BuildAuthorizeURL assembles the upstream Google OAuth 2.0 authorize URL
 // with an HMAC-signed state token binding (appID, callbackIndex).
 func (s *GoogleOAuthService) BuildAuthorizeURL(appID string, cfg *model.GoogleOAuthConfig, callbackIndex int, now time.Time) (string, error) {
+	return s.BuildAuthorizeURLWithClientState(appID, cfg, callbackIndex, "", now)
+}
+
+// BuildAuthorizeURLWithClientState is like BuildAuthorizeURL, optionally
+// embedding a validated caller-supplied clientState into a domain-isolated
+// Google v2 state token. Empty clientState preserves the legacy v1 format.
+func (s *GoogleOAuthService) BuildAuthorizeURLWithClientState(appID string, cfg *model.GoogleOAuthConfig, callbackIndex int, clientState string, now time.Time) (string, error) {
 	if cfg == nil || cfg.ClientID == "" || cfg.ClientSecret == "" || len(cfg.CallbackURLs) == 0 {
 		return "", ErrGoogleNotConfigured
 	}
@@ -112,7 +119,7 @@ func (s *GoogleOAuthService) BuildAuthorizeURL(appID string, cfg *model.GoogleOA
 	}
 	redirectURI := cfg.CallbackURLs[callbackIndex]
 
-	state, err := util.IssueOAuthState(s.stateSecret, googleStateAppBinding(appID), callbackIndex, now)
+	state, err := util.IssueOAuthStateWithClientState(s.stateSecret, googleStateAppBinding(appID), callbackIndex, clientState, now)
 	if err != nil {
 		return "", fmt.Errorf("issue state: %w", err)
 	}
@@ -131,6 +138,12 @@ func (s *GoogleOAuthService) BuildAuthorizeURL(appID string, cfg *model.GoogleOA
 // and returns the bound callbackIndex.
 func (s *GoogleOAuthService) VerifyCallbackState(state, expectedAppID string, now time.Time) (int, error) {
 	return util.VerifyOAuthState(s.stateSecret, state, googleStateAppBinding(expectedAppID), now)
+}
+
+// VerifyCallbackStateWithClientState verifies both v1 (clientState == "")
+// and v2 (non-empty clientState) domain-isolated Google callback state tokens.
+func (s *GoogleOAuthService) VerifyCallbackStateWithClientState(state, expectedAppID string, now time.Time) (int, string, error) {
+	return util.VerifyOAuthStateWithClientState(s.stateSecret, state, googleStateAppBinding(expectedAppID), now)
 }
 
 // ExchangeCode exchanges an authorization code at Google's token endpoint

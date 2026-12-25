@@ -30,6 +30,20 @@ import (
 // leaked state token expires before an attacker can plausibly replay it.
 const StateExpiry = 5 * time.Minute
 
+const (
+	// MaxClientStateLen caps the optional caller-supplied client state
+	// round-tripped in v2 OAuth state tokens.
+	MaxClientStateLen = 128
+
+	stateVersionV2 byte = 0x02
+
+	v1PayloadLen  = 8 + 4 + 16
+	v1TokenLen    = v1PayloadLen + sha256.Size // 60 bytes
+	v2HeaderLen   = 1 + 8 + 4 + 16 + 2         // 31 bytes
+	v2MinTokenLen = v2HeaderLen + 1 + sha256.Size
+	v2MaxTokenLen = v2HeaderLen + MaxClientStateLen + sha256.Size
+)
+
 // seenNonces is a process-local set of (nonce, expiry) pairs observed by
 // VerifyOAuthState. Entries expire after StateExpiry so the set stays bounded
 // by the legitimate issuance rate × expiry window. We use the nonce's
@@ -90,6 +104,25 @@ type statePayload struct {
 // them iterate.
 var ErrInvalidState = errors.New("invalid oauth state")
 
+// ErrInvalidClientState signals an invalid optional client state (must be
+// 1..=128 bytes of RFC 3986 unreserved ASCII [A-Za-z0-9._~-]).
+var ErrInvalidClientState = errors.New("invalid client oauth state")
+
+// ValidateClientState checks that clientState is 1..=128 bytes of [A-Za-z0-9._~-].
+func ValidateClientState(clientState string) error {
+	if len(clientState) == 0 || len(clientState) > MaxClientStateLen {
+		return ErrInvalidClientState
+	}
+	for i := 0; i < len(clientState); i++ {
+		b := clientState[i]
+		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+			b == '.' || b == '_' || b == '~' || b == '-') {
+			return ErrInvalidClientState
+		}
+	}
+	return nil
+}
+
 // IssueOAuthState returns a state token bound to appID and callbackIndex
 // (the index into apps.config.oauth_providers.github.callback_urls the caller
 // intends to redirect to after GitHub's callback). secret is the server-side
@@ -101,6 +134,13 @@ var ErrInvalidState = errors.New("invalid oauth state")
 // path implies a programming error — the sentinel lets tests and admin code
 // distinguish "bad input" from "everything else" without parsing messages.
 func IssueOAuthState(secret []byte, appID string, callbackIndex int, now time.Time) (string, error) {
+	return IssueOAuthStateWithClientState(secret, appID, callbackIndex, "", now)
+}
+
+// IssueOAuthStateWithClientState emits the 60-byte v1 token when clientState is
+// empty, or a length-disjoint v2 token (0x02 || expiry || callback_index ||
+// nonce || len(2) || client_state || hmac) when non-empty.
+func IssueOAuthStateWithClientState(secret []byte, appID string, callbackIndex int, clientState string, now time.Time) (string, error) {
 	if len(secret) == 0 {
 		return "", ErrInvalidState
 	}
@@ -109,6 +149,11 @@ func IssueOAuthState(secret []byte, appID string, callbackIndex int, now time.Ti
 	}
 	if callbackIndex < 0 || callbackIndex > 0xFFFFFFFF {
 		return "", ErrInvalidState
+	}
+	if clientState != "" {
+		if err := ValidateClientState(clientState); err != nil {
+			return "", err
+		}
 	}
 
 	nonce := make([]byte, 16)
@@ -120,7 +165,12 @@ func IssueOAuthState(secret []byte, appID string, callbackIndex int, now time.Ti
 	}
 
 	expiry := now.Add(StateExpiry).Unix()
-	payload := encodeState(expiry, uint32(callbackIndex), nonce)
+	var payload []byte
+	if clientState == "" {
+		payload = encodeState(expiry, uint32(callbackIndex), nonce)
+	} else {
+		payload = encodeStateV2(expiry, uint32(callbackIndex), nonce, clientState)
+	}
 	sig := signState(secret, payload, appID)
 
 	out := make([]byte, 0, len(payload)+sha256.Size)
@@ -129,49 +179,83 @@ func IssueOAuthState(secret []byte, appID string, callbackIndex int, now time.Ti
 	return base64.RawURLEncoding.EncodeToString(out), nil
 }
 
-// VerifyOAuthState parses a state token previously produced by
-// IssueOAuthState. On success it returns the bound appID and callbackIndex.
+// VerifyOAuthState parses a 60-byte v1 state token previously produced by
+// IssueOAuthState. On success it returns the bound callbackIndex.
 // On any failure (bad base64, wrong length, signature mismatch, expiry
 // passed, nonce replayed) it returns ErrInvalidState.
 func VerifyOAuthState(secret []byte, token, expectedAppID string, now time.Time) (callbackIndex int, err error) {
-	if len(secret) == 0 {
+	if len(secret) == 0 || expectedAppID == "" {
 		return 0, ErrInvalidState
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(token))
+	if err != nil || len(raw) != v1TokenLen {
+		return 0, ErrInvalidState
+	}
+	return verifyStateV1(secret, raw, expectedAppID, now)
+}
+
+// VerifyOAuthStateWithClientState verifies both v1 (60-byte, returning
+// clientState == "") and v2 (64..191-byte, returning the original verified
+// clientState) state tokens.
+func VerifyOAuthStateWithClientState(secret []byte, token, expectedAppID string, now time.Time) (callbackIndex int, clientState string, err error) {
+	if len(secret) == 0 || expectedAppID == "" {
+		return 0, "", ErrInvalidState
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(token))
 	if err != nil {
-		return 0, ErrInvalidState
+		return 0, "", ErrInvalidState
 	}
-	// 8 (expiry) + 4 (callback_index) + 16 (nonce) + 32 (sha256) = 60
-	const want = 8 + 4 + 16 + sha256.Size
-	if len(raw) != want {
-		return 0, ErrInvalidState
+	switch {
+	case len(raw) == v1TokenLen:
+		idx, err := verifyStateV1(secret, raw, expectedAppID, now)
+		return idx, "", err
+	case len(raw) >= v2MinTokenLen && len(raw) <= v2MaxTokenLen:
+		return verifyStateV2(secret, raw, expectedAppID, now)
+	default:
+		return 0, "", ErrInvalidState
 	}
+}
 
+func verifyStateV1(secret, raw []byte, expectedAppID string, now time.Time) (int, error) {
 	payload := raw[:len(raw)-sha256.Size]
-	gotSig := raw[len(raw)-sha256.Size:]
-	wantSig := signState(secret, payload, expectedAppID)
-	// hmac.Equal is constant-time. Compare both 32-byte slices.
-	if !hmac.Equal(gotSig, wantSig) {
+	if !hmac.Equal(raw[len(raw)-sha256.Size:], signState(secret, payload, expectedAppID)) {
 		return 0, ErrInvalidState
 	}
+	return verifyCorePayload(payload, now)
+}
 
-	expiry := int64(binary.BigEndian.Uint64(payload[:8]))
+func verifyStateV2(secret, raw []byte, expectedAppID string, now time.Time) (int, string, error) {
+	if raw[0] != stateVersionV2 {
+		return 0, "", ErrInvalidState
+	}
+	payload := raw[:len(raw)-sha256.Size]
+	if !hmac.Equal(raw[len(raw)-sha256.Size:], signState(secret, payload, expectedAppID)) {
+		return 0, "", ErrInvalidState
+	}
+	csLen := int(binary.BigEndian.Uint16(payload[29:31]))
+	if csLen < 1 || csLen > MaxClientStateLen || len(payload) != v2HeaderLen+csLen {
+		return 0, "", ErrInvalidState
+	}
+	clientState := string(payload[v2HeaderLen:])
+	if err := ValidateClientState(clientState); err != nil {
+		return 0, "", ErrInvalidState
+	}
+	idx, err := verifyCorePayload(payload[1:29], now)
+	if err != nil {
+		return 0, "", err
+	}
+	return idx, clientState, nil
+}
+
+func verifyCorePayload(core []byte, now time.Time) (int, error) {
+	expiry := int64(binary.BigEndian.Uint64(core[:8]))
 	if now.Unix() > expiry {
 		return 0, ErrInvalidState
 	}
-
-	nonce := payload[12 : 12+16]
-	// Replay guard: a captured state used twice within its expiry window
-	// must be rejected, even though the signature still validates. The
-	// process-local seenNonces set records first-use; rememberNonce
-	// returns false on a second hit (and lazily evicts entries that
-	// have passed their expiry).
-	if fresh := rememberNonce(nonce, time.Unix(expiry, 0)); !fresh {
+	if !rememberNonce(core[12:28], time.Unix(expiry, 0)) {
 		return 0, ErrInvalidState
 	}
-
-	idx := binary.BigEndian.Uint32(payload[8:12])
-	return int(idx), nil
+	return int(binary.BigEndian.Uint32(core[8:12])), nil
 }
 
 // ClearSeenNonces empties the per-process nonce replay set. Exported for
@@ -195,6 +279,17 @@ func encodeState(expiry int64, callbackIndex uint32, nonce []byte) []byte {
 	binary.BigEndian.PutUint32(ibuf[:], callbackIndex)
 	out = append(out, ibuf[:]...)
 	out = append(out, nonce...)
+	return out
+}
+
+// encodeStateV2 packs version(0x02) || expiry(8) || callback_index(4) ||
+// nonce(16) || client_state_len(2) || client_state(N).
+func encodeStateV2(expiry int64, callbackIndex uint32, nonce []byte, clientState string) []byte {
+	out := make([]byte, 0, v2HeaderLen+len(clientState))
+	out = append(out, stateVersionV2)
+	out = append(out, encodeState(expiry, callbackIndex, nonce)...)
+	out = binary.BigEndian.AppendUint16(out, uint16(len(clientState)))
+	out = append(out, clientState...)
 	return out
 }
 

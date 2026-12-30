@@ -12,6 +12,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 jobs:
   governance-and-verify:
@@ -28,6 +29,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           MG_BASE: ${{ github.event.merge_group.base_sha }}
@@ -49,6 +52,12 @@ jobs:
             MBASE="$(git merge-base "$BASE_CANDIDATE" "$PR_HEAD" 2>/dev/null || git rev-parse "$BASE_CANDIDATE")"
             echo "base=${MBASE}" >> "$GITHUB_OUTPUT"
             echo "head=${PR_HEAD}" >> "$GITHUB_OUTPUT"
+            if [[ "$BASE_REF" == "$DEFAULT_BRANCH" && "$PR_DRAFT" != "true" ]]; then
+              echo "run_gate5=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_gate5=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Stack/Draft CI 分层放行：非栈底 PR (base=${BASE_REF} != ${DEFAULT_BRANCH}) 或 Draft PR (draft=${PR_DRAFT}) 仅执行秒级 Gate 0-4b 元数据门禁，跳过 Gate 5 构建测试直至成为栈底 Ready PR。"
+            fi
           else
             if ! git cat-file -e "${MG_BASE}^{commit}" 2>/dev/null; then
               git fetch origin "$MG_BASE" --quiet 2>/dev/null || true
@@ -58,6 +67,7 @@ jobs:
             fi
             echo "base=${MG_BASE}" >> "$GITHUB_OUTPUT"
             echo "head=${MG_HEAD}" >> "$GITHUB_OUTPUT"
+            echo "run_gate5=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Gate 0 — Optional Release Freeze Soft Lock (Active Only When RELEASE_FREEZE_TAG Is Set)
@@ -186,7 +196,7 @@ jobs:
           if grep -qi 'refactor' <<< "$PR_LABELS"; then IS_REFACTOR=true; fi
           if grep -Eiq '(变更类型|Change[ \t]+Type|PR[ \t]+Type)[^`\n]*`?refactor(-pure)?`?' <<< "$CLEAN_BODY"; then IS_REFACTOR=true; fi
           if [[ "$IS_REFACTOR" == "true" ]] && ! grep -Fq '"allow-test-edit"' <<< "$PR_LABELS"; then
-            MOD_TESTS="$(git -c core.quotepath=false diff -M --diff-filter=MDR --name-status "$BASE_SHA" "$HEAD_SHA" | awk -F '\t' '
+            MOD_TESTS="$(git -c core.quotepath=false diff -M --diff-filter=MDRT --name-status "$BASE_SHA" "$HEAD_SHA" | awk -F '\t' '
               function is_test(p) {
                 if (p ~ /(^|\/)docs\// || p ~ /\.md$/) return 0
                 return (p ~ /(^|\/)(tests?|__tests__|e2e)\// ||
@@ -216,7 +226,7 @@ jobs:
           if grep -Eq '"(allow-large-pr|mechanical-codemod|allow-governance-edit|release-train)"' <<< "$PR_LABELS"; then
             exit 0
           fi
-          NET_LOGIC_ADDED="$(git -c core.quotepath=false diff -M --numstat --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" | awk -F '\t' '
+          NET_LOGIC_ADDED="$(git -c core.quotepath=false diff -M --numstat --diff-filter=ACMRT "$BASE_SHA" "$HEAD_SHA" | awk -F '\t' '
             $1 == "-" { next }
             {
               p = $3
@@ -331,12 +341,456 @@ jobs:
             printf '%s' "$HIT_CONTRACTS"
           fi
 
+      - name: Gate 4c — Tiered Verify Freshness and Escalation Anti-Bypass Guard
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GATE_RUN_ID: ${{ github.run_id }}
+          HEAVY_PATH_REGEX: ""
+          DOCS_SKIP_EXCLUDE_REGEX: ""
+        run: |
+          python3 - <<'PY'
+          # === YH_TIERED_CI_SHARED_CORE_START ===
+          import http.client
+          import json
+          import os
+          import re
+          import signal
+          import socket
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          TIER_RANKS = {"skip": 0, "docs-skip": 1, "light": 2, "heavy": 3}
+          TIER_STEP_NAMES = {
+              "skip": "Tier: skip — Non-bottom Stack or Draft PR (Deferred)",
+              "docs-skip": "Tier: docs-skip — Pure Documentation Change",
+              "light": "Tier: light — Fast Lint, Typecheck and Affected Unit Tests",
+              "heavy": "Tier: heavy — Full Build, Integration and E2E Suite",
+          }
+          _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+          _HEAVY_LABEL_RE = re.compile(r"^(?:contract-spine|breaking-change|release-train|full-ci)$")
+          _PROTECTED_EXEC_PATH_RE = re.compile(
+              r"^(?:\.github/|scripts/local-peer-review\.sh$|scripts/release-preflight\.sh$|\.contract-paths$|"
+              r"\.agents/skills/ship-(?:stack|release)/|\.claude/commands/ship-(?:stack|release)\.md$)"
+          )
+          _GATE4B_EXCLUDED_RE = re.compile(
+              r"(?:^|/)docs/|\.md$|(?:^|/)(?:tests?|__tests__|e2e|testdata)/|"
+              r"(?:^|/)test_[^/]+\.py$|_test\.(?:go|py|rs)$|\.(?:test|spec)\.[A-Za-z0-9]+$|Tests?\.(?:java|kt|cs)$"
+          )
+          _GATE4B_CONTRACT_RE = re.compile(
+              r"(?:^|/)migrations/|(?:^|/)alembic/versions/|(?:^|/)schema\.prisma$|(?:^|/)schema\.sql$|"
+              r"(?:^|/)drizzle/.*schema\.(?:ts|js)$|(?:^|/)(?:db|database|sql)/schema\.(?:sql|rb|ts|go|rs)$|"
+              r"\.proto$|(?:^|/)proto/|\.(?:graphql|gql)$|(?:^|/)(?:openapi|swagger)\.(?:ya?ml|json)$|"
+              r"(?:^|/)openapi/|(?:^|/)(?:contracts|api-contracts|shared-types|ipc-contracts)/|"
+              r"(?:^|/)src-tauri/(?:capabilities|permissions)/"
+          )
+          _PURE_DOCS_FILE_RE = re.compile(
+              r"(?:^|/)(?:LICENSE|COPYING|NOTICE)(?:\.(?:md|rst|txt))?$|\.(?:md|mdx|rst)$|^\.(?:gitignore|editorconfig|gitattributes)$"
+          )
+          _ATTEST_KEYS = frozenset({"repo", "pr", "head", "base", "basesha", "tested", "mode", "p1", "p2", "wf", "run", "attempt", "tier"})
+
+          def install_cancellation_handlers():
+              signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+              signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+
+          def tier_rank(tier):
+              if not isinstance(tier, str) or tier not in TIER_RANKS:
+                  raise ValueError(f"Unknown verification tier: {tier!r}")
+              return TIER_RANKS[tier]
+
+          def _compile_optional_tier_regex(pattern, env_name):
+              if not pattern:
+                  return None
+              if any(c in pattern for c in ("\x00", "\r", "\n")):
+                  raise ValueError(f"Control character not allowed in {env_name}")
+              try:
+                  return re.compile(pattern)
+              except re.error as exc:
+                  raise ValueError(f"Invalid regex for {env_name}: {exc}") from exc
+
+          def normalize_contract_bounds(raw_bounds):
+              out = []
+              for raw in raw_bounds:
+                  s = re.sub(r"^[-*][ \t]+", "", re.sub(r"[ \t]*#.*$", "", str(raw).rstrip("\r\n")).strip()).strip("`").strip().replace("\\", "/")
+                  s = re.sub(r"/\*\*?$", "/", re.sub(r"^(?:\./|/)+", "", s))
+                  if s and s != "." and not re.fullmatch(r"\*+/?", s):
+                      out.append(s)
+              return out
+
+          def read_custom_contract_bounds():
+              if os.path.isfile(".contract-paths") and not os.path.islink(".contract-paths"):
+                  with open(".contract-paths", "r", encoding="utf-8", errors="replace") as fh:
+                      return normalize_contract_bounds(fh.read().splitlines())
+              return []
+
+          def classify_pr_tier(event_name, default_branch, base_ref, draft, labels, changed_files, custom_contract_bounds=(), heavy_path_regex="", docs_skip_exclude_regex=""):
+              if event_name in ("push", "merge_group"):
+                  return "heavy"
+              if base_ref != default_branch or bool(draft):
+                  return "skip"
+              heavy_re = _compile_optional_tier_regex(heavy_path_regex, "HEAVY_PATH_REGEX")
+              excl_re = _compile_optional_tier_regex(docs_skip_exclude_regex, "DOCS_SKIP_EXCLUDE_REGEX")
+              if any(_HEAVY_LABEL_RE.match(str(lb)) for lb in labels):
+                  return "heavy"
+              files = [re.sub(r"^(?:\./)+", "", str(f).replace("\\", "/")) for f in changed_files if str(f).strip()]
+              bounds = normalize_contract_bounds(custom_contract_bounds)
+              for p in files:
+                  if _PROTECTED_EXEC_PATH_RE.match(p) or (heavy_re and heavy_re.search(p)):
+                      return "heavy"
+                  if not _GATE4B_EXCLUDED_RE.search(p) and (
+                      _GATE4B_CONTRACT_RE.search(p) or any(p == cb or p.startswith(cb.rstrip("/") + "/") for cb in bounds)
+                  ):
+                      return "heavy"
+              if files and all(_PURE_DOCS_FILE_RE.search(p) for p in files) and (not excl_re or not any(excl_re.search(p) for p in files)):
+                  return "docs-skip"
+              return "light"
+
+          def github_api_get_json(url, token, max_attempts=3, total_budget=35.0, connect_timeout=5.0, per_req_timeout=10.0, deadline=None):
+              if not isinstance(token, str) or not token.strip():
+                  return "AUTH_FORBIDDEN", None, {"status": 0, "reason": "missing_token"}
+              op_deadline = deadline if deadline is not None else (time.monotonic() + total_budget)
+              last_code, last_meta = "TRANSIENT_ERROR", {"status": 0}
+              for attempt in range(1, max_attempts + 1):
+                  req_t0 = time.monotonic()
+                  if op_deadline - req_t0 <= 0:
+                      return last_code, None, last_meta
+                  req_deadline = min(req_t0 + per_req_timeout, op_deadline)
+                  req = urllib.request.Request(url, headers={
+                      "Authorization": f"Bearer {token.strip()}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "yh-project-workflow",
+                  })
+                  try:
+                      with urllib.request.urlopen(req, timeout=min(connect_timeout, req_deadline - req_t0)) as resp:
+                          chunks = []
+                          while True:
+                              rem_req = min(req_deadline, op_deadline) - time.monotonic()
+                              if rem_req <= 0:
+                                  raise TimeoutError("request or operation deadline exceeded")
+                              sock_obj = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                              if sock_obj is not None and hasattr(sock_obj, "settimeout"):
+                                  sock_obj.settimeout(min(connect_timeout, rem_req))
+                              chunk = resp.read(16384)
+                              if time.monotonic() > req_deadline or time.monotonic() > op_deadline:
+                                  raise TimeoutError("request or operation deadline exceeded")
+                              if not chunk:
+                                  break
+                              chunks.append(chunk)
+                          raw_body = b"".join(chunks)
+                      data = json.loads(raw_body.decode("utf-8", errors="strict"))
+                      return ("OK_DATA", data, {"status": 200}) if isinstance(data, dict) else ("MALFORMED_RESPONSE", None, {"status": 200})
+                  except (UnicodeDecodeError, json.JSONDecodeError):
+                      return "MALFORMED_RESPONSE", None, {"status": 200}
+                  except urllib.error.HTTPError as exc:
+                      st = int(exc.code)
+                      hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+                      if st == 401 or (st == 403 and hdrs.get("x-ratelimit-remaining") != "0"):
+                          return "AUTH_FORBIDDEN", None, {"status": st}
+                      if st == 404:
+                          return "NOT_FOUND", None, {"status": 404}
+                      is_rl = st == 429 or (st == 403 and hdrs.get("x-ratelimit-remaining") == "0")
+                      last_code, last_meta = ("RATE_LIMITED" if is_rl else "TRANSIENT_ERROR"), {"status": st}
+                      raw_ra = hdrs.get("retry-after", "")
+                      wait_s = float(raw_ra) if (is_rl and raw_ra.isdigit()) else float(2 * attempt)
+                  except (urllib.error.URLError, http.client.HTTPException, TimeoutError, socket.timeout, OSError):
+                      last_code, last_meta, wait_s = "TRANSIENT_ERROR", {"status": 0}, float(2 * attempt)
+                  if attempt >= max_attempts or wait_s < 0 or wait_s >= (op_deadline - time.monotonic()):
+                      return last_code, None, last_meta
+                  if wait_s > 0:
+                      time.sleep(wait_s)
+              return last_code, None, last_meta
+
+          def resolve_live_pr_metadata(api_base, repo, pr_number, expected_head_sha, token):
+              code, data, _ = github_api_get_json(f"{api_base.rstrip('/')}/repos/{repo}/pulls/{pr_number}", token)
+              if code != "OK_DATA" or not isinstance(data, dict):
+                  return ("TRANSIENT_ERROR" if code == "NOT_FOUND" else code), None
+              if not {"head", "base", "draft", "labels"} <= set(data.keys()):
+                  return "MALFORMED_RESPONSE", None
+              head, base, draft, labels = data["head"], data["base"], data["draft"], data["labels"]
+              if (
+                  not isinstance(head, dict) or "sha" not in head or not isinstance(head["sha"], str) or not _HEX40_RE.match(head["sha"])
+                  or not isinstance(base, dict) or "ref" not in base or "sha" not in base
+                  or not isinstance(base["ref"], str) or not base["ref"].strip()
+                  or not isinstance(base["sha"], str) or not _HEX40_RE.match(base["sha"]) or type(draft) is not bool
+                  or not isinstance(labels, list) or any(not isinstance(x, dict) or "name" not in x or not isinstance(x["name"], str) or not x["name"].strip() for x in labels)
+              ):
+                  return "MALFORMED_RESPONSE", None
+              meta = {"pr": int(pr_number), "head_sha": head["sha"], "base_ref": base["ref"], "base_sha": base["sha"], "draft": draft, "labels": [x["name"] for x in labels]}
+              return ("SUPERSEDED" if head["sha"] != expected_head_sha else "OK_LIVE"), meta
+
+          def verify_tested_tree_identity(tested_sha, mode, p1, p2, live_base_sha, live_head_sha, git_parents_fn, git_is_ancestor_fn):
+              if mode == "merge":
+                  return p1 == live_base_sha and p2 == live_head_sha and git_parents_fn(tested_sha) == (live_base_sha, live_head_sha)
+              return mode == "head" and tested_sha == live_head_sha and p1 == "none" and p2 == "none" and git_is_ancestor_fn(live_base_sha, live_head_sha)
+
+          def git_run(*args):
+              r = subprocess.run(["git", *args], text=True, capture_output=True, check=False)
+              return r.returncode, r.stdout.strip()
+
+          def ensure_commit_present(sha, fallback_ref=""):
+              if sha and git_run("cat-file", "-e", f"{sha}^{{commit}}")[0] != 0:
+                  rc_f, _ = git_run("fetch", "origin", sha, "--quiet")
+                  if rc_f != 0 and fallback_ref:
+                      git_run("fetch", "origin", fallback_ref, "--quiet")
+          # === YH_TIERED_CI_SHARED_CORE_END ===
+
+          def parse_verify_attestation_step(step_name):
+              m = re.fullmatch(r"Verify Attestation \[([^\]]+)\]", str(step_name).strip())
+              if not m:
+                  return None
+              kv = {}
+              for tok in m.group(1).split():
+                  if "=" not in tok:
+                      return None
+                  k, v = tok.split("=", 1)
+                  if k in kv or not v:
+                      return None
+                  kv[k] = v
+              if set(kv.keys()) != _ATTEST_KEYS or not all(_HEX40_RE.match(kv[k]) for k in ("head", "basesha", "tested")):
+                  return None
+              if kv["tier"] not in TIER_RANKS or not all(kv[k].isdigit() and int(kv[k]) >= 1 for k in ("pr", "run", "attempt")):
+                  return None
+              if kv["mode"] == "merge":
+                  return kv if (_HEX40_RE.match(kv["p1"]) and _HEX40_RE.match(kv["p2"])) else None
+              return kv if (kv["mode"] == "head" and kv["p1"] == "none" and kv["p2"] == "none") else None
+
+          def fetch_paginated_github_items(url_base, item_key, token, deadline=None):
+              op_deadline = deadline if deadline is not None else (time.monotonic() + 35.0)
+              items = []
+              truncated = False
+              for page in range(1, 4):
+                  sep = "&" if "?" in url_base else "?"
+                  code, data, _ = github_api_get_json(f"{url_base}{sep}per_page=100&page={page}", token, deadline=op_deadline)
+                  if code != "OK_DATA" or not isinstance(data, dict):
+                      return code, [], False
+                  if "total_count" not in data or item_key not in data:
+                      return "MALFORMED_RESPONSE", [], False
+                  tc, arr = data["total_count"], data[item_key]
+                  if type(tc) is not int or tc < 0 or not isinstance(arr, list) or any(not isinstance(x, dict) for x in arr):
+                      return "MALFORMED_RESPONSE", [], False
+                  if not arr:
+                      if len(items) < tc:
+                          return "MALFORMED_RESPONSE", [], False
+                      break
+                  items.extend(arr)
+                  if len(items) >= tc:
+                      break
+                  truncated = page == 3 and len(items) < tc
+              return "OK_DATA", items, truncated
+
+          def evaluate_gate4c_runs(api_base, repo, pr_number, live_meta, required_tier, token, git_parents_fn, git_is_ancestor_fn, deadline=None):
+              req_rank = tier_rank(required_tier)
+              if required_tier == "skip":
+                  return "Satisfied", "skip", None
+              expected_wf = ".github/workflows/agent-pr-verify.yml"
+              base_url = api_base.rstrip("/")
+              now_r = time.monotonic()
+              runs_deadline = min(deadline, now_r + 35.0) if deadline is not None else (now_r + 35.0)
+              r_code, raw_runs, runs_trunc = fetch_paginated_github_items(
+                  f"{base_url}/repos/{repo}/actions/runs?head_sha={live_meta['head_sha']}&event=pull_request", "workflow_runs", token, deadline=runs_deadline
+              )
+              if r_code != "OK_DATA":
+                  return ("TRANSIENT_ERROR" if r_code == "NOT_FOUND" else r_code), "runs_api_error", None
+              cands = []
+              req_run_keys = {"id", "run_attempt", "path", "status", "conclusion", "head_sha"}
+              for r in raw_runs:
+                  if (
+                      not req_run_keys <= set(r.keys())
+                      or type(r["id"]) is not int or type(r["run_attempt"]) is not int or r["run_attempt"] < 1
+                      or not isinstance(r["path"], str) or not isinstance(r["status"], str) or not r["status"]
+                      or (r["conclusion"] is not None and not isinstance(r["conclusion"], str)) or not isinstance(r["head_sha"], str)
+                  ):
+                      return "MALFORMED_RESPONSE", "invalid_run_schema", None
+                  if r["path"] == expected_wf and r["head_sha"] == live_meta["head_sha"]:
+                      cands.append(r)
+              cands.sort(key=lambda x: x["id"], reverse=True)
+              req_job_keys = {"name", "status", "conclusion", "steps"}
+              req_step_keys = {"name", "status", "conclusion"}
+              for r in cands[:10]:
+                  j_url = f"{base_url}/repos/{repo}/actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs"
+                  now_j = time.monotonic()
+                  jobs_deadline = min(deadline, now_j + 35.0) if deadline is not None else (now_j + 35.0)
+                  j_code, jobs, j_trunc = fetch_paginated_github_items(j_url, "jobs", token, deadline=jobs_deadline)
+                  if j_code == "NOT_FOUND" and r["status"] != "completed":
+                      if jobs_deadline - time.monotonic() > 2.0:
+                          time.sleep(2.0)
+                          j_code, jobs, j_trunc = fetch_paginated_github_items(j_url, "jobs", token, deadline=jobs_deadline)
+                  if j_code != "OK_DATA":
+                      return ("ATTEMPT_JOBS_MISSING" if j_code == "NOT_FOUND" else j_code), "attempt_jobs_error", r
+                  if j_trunc:
+                      return "PAGINATION_TRUNCATED", "jobs_truncated", r
+                  for j in jobs:
+                      if (
+                          not req_job_keys <= set(j.keys())
+                          or not isinstance(j["name"], str) or not isinstance(j["status"], str) or not j["status"]
+                          or (j["conclusion"] is not None and not isinstance(j["conclusion"], str)) or not isinstance(j["steps"], list)
+                      ):
+                          return "MALFORMED_RESPONSE", "invalid_job_schema", r
+                      for s in j["steps"]:
+                          if (
+                              not isinstance(s, dict) or not req_step_keys <= set(s.keys())
+                              or not isinstance(s["name"], str) or not isinstance(s["status"], str) or not s["status"]
+                              or (s["conclusion"] is not None and not isinstance(s["conclusion"], str))
+                          ):
+                              return "MALFORMED_RESPONSE", "invalid_steps_schema", r
+                  tv_jobs = [j for j in jobs if j["name"] == "tiered-verify"]
+                  if len(tv_jobs) > 1:
+                      return "MALFORMED_RESPONSE", "duplicate_tiered_verify_job", r
+                  if not tv_jobs:
+                      return ("ATTEMPT_JOBS_MISSING" if r["status"] == "completed" else "Pending"), "missing_tiered_verify_job", r
+                  tv = tv_jobs[0]
+                  steps = tv["steps"]
+                  att_hits = [(s, parse_verify_attestation_step(s["name"])) for s in steps if s["name"].startswith("Verify Attestation [")]
+                  if len(att_hits) == 1 and att_hits[0][0]["status"] == "completed" and att_hits[0][0]["conclusion"] == "success" and att_hits[0][1] is not None:
+                      cand_att = att_hits[0][1]
+                      if (
+                          cand_att["repo"] == repo and cand_att["head"] == live_meta["head_sha"] and cand_att["wf"] == expected_wf
+                          and cand_att["run"] == str(r["id"]) and cand_att["attempt"] == str(r["run_attempt"]) and cand_att["pr"] != str(pr_number)
+                      ):
+                          continue
+                  if any(s["name"].startswith("Tier: ") and s["name"] not in TIER_STEP_NAMES.values() for s in steps):
+                      return "Failed", "unknown_tier_step", r
+                  if r["conclusion"] is not None and r["conclusion"] != "success":
+                      return "Failed", f"run_conclusion_{r['conclusion']}", r
+                  if tv["conclusion"] is not None and tv["conclusion"] != "success":
+                      return "Failed", f"job_conclusion_{tv['conclusion']}", r
+                  if any(s["conclusion"] in ("failure", "cancelled", "timed_out", "action_required") for s in steps):
+                      return "Failed", "step_failed_or_cancelled", r
+                  if r["status"] == "completed":
+                      if r["conclusion"] != "success" or tv["status"] != "completed" or tv["conclusion"] != "success":
+                          return "Failed", f"completed_bad_conclusion:{r['conclusion']}", r
+                      if len(att_hits) != 1 or att_hits[0][0]["status"] != "completed" or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
+                          return "Failed", "completed_missing_or_bad_attestation", r
+                  elif r["status"] != "in_progress":
+                      return "Pending", f"run_{r['status']}", r
+                  else:
+                      if not att_hits or att_hits[0][0]["status"] != "completed":
+                          return "Pending", "awaiting_attestation", r
+                      if len(att_hits) != 1 or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
+                          return "Failed", "attestation_step_failed", r
+                  att = att_hits[0][1]
+                  if any(att[k] != v for k, v in (("repo", repo), ("pr", str(pr_number)), ("head", live_meta["head_sha"]), ("wf", expected_wf), ("run", str(r["id"])), ("attempt", str(r["run_attempt"])))):
+                      return "Failed", "attestation_identity_mismatch", r
+                  tree_ok = verify_tested_tree_identity(att["tested"], att["mode"], att["p1"], att["p2"], live_meta["base_sha"], live_meta["head_sha"], git_parents_fn, git_is_ancestor_fn)
+                  if att["base"] != live_meta["base_ref"] or att["basesha"] != live_meta["base_sha"] or not tree_ok or tier_rank(att["tier"]) < req_rank:
+                      return "Insufficient", f"tier={att['tier']}<{required_tier}_or_tree_mismatch", r
+                  exp_step = TIER_STEP_NAMES[att["tier"]]
+                  other_active = any(s["name"] in TIER_STEP_NAMES.values() and s["name"] != exp_step and (s["status"] == "in_progress" or s["conclusion"] == "success") for s in steps)
+                  matching_steps = [s for s in steps if s["name"] == exp_step]
+                  if other_active or len(matching_steps) != 1:
+                      return "Failed", "tier_step_duplicate_or_inconsistent", r
+                  t_step = matching_steps[0]
+                  if r["status"] == "completed":
+                      return ("Satisfied", f"completed:{att['tier']}", r) if (t_step["status"] == "completed" and t_step["conclusion"] == "success") else ("Failed", "tier_step_not_success", r)
+                  if t_step["conclusion"] is not None and t_step["conclusion"] != "success":
+                      return "Failed", f"tier_step_{t_step['conclusion']}", r
+                  if t_step["status"] == "queued":
+                      return "Pending", "attested_setup_in_progress", r
+                  if tv["status"] == "in_progress" and t_step["status"] == "in_progress":
+                      return "Satisfied", f"in_progress:{att['tier']}", r
+                  return "Pending", f"awaiting_job_completion:{t_step['status']}", r
+              return ("PAGINATION_TRUNCATED" if runs_trunc else "Pending"), "no_matching_verify_run", None
+
+          def main():
+              install_cancellation_handlers()
+              token = os.environ.get("GITHUB_TOKEN", "")
+              api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+              repo = os.environ.get("GITHUB_REPOSITORY", "")
+              action = os.environ.get("EVENT_ACTION", "")
+              pr_raw = os.environ.get("PR_NUMBER", "")
+              expected_head = os.environ.get("EVENT_HEAD_SHA", "")
+              default_branch = os.environ.get("DEFAULT_BRANCH", "main")
+              gate_run_id = os.environ.get("GATE_RUN_ID", "")
+              heavy_re = os.environ.get("HEAVY_PATH_REGEX", "")
+              docs_excl_re = os.environ.get("DOCS_SKIP_EXCLUDE_REGEX", "")
+              if not pr_raw.isdigit():
+                  print(f"::error::Gate 4c invalid PR_NUMBER={pr_raw!r}", file=sys.stderr)
+                  sys.exit(1)
+              pr_num = int(pr_raw)
+              code, meta = resolve_live_pr_metadata(api_url, repo, pr_num, expected_head, token)
+              if code != "OK_LIVE" or meta is None:
+                  print(f"::error::Gate 4c failed live PR metadata resolution (code={code}); refusing stale webhook fallback.", file=sys.stderr)
+                  sys.exit(1)
+              ensure_commit_present(meta["base_sha"], meta["base_ref"])
+              ensure_commit_present(meta["head_sha"])
+              rc_mb, mbase = git_run("merge-base", meta["base_sha"], meta["head_sha"])
+              base_for_diff = mbase if (rc_mb == 0 and mbase) else meta["base_sha"]
+              _, diff_out = git_run("-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", base_for_diff, meta["head_sha"])
+              changed = [ln for ln in diff_out.splitlines() if ln.strip()]
+              req_tier = classify_pr_tier(
+                  "pull_request", default_branch, meta["base_ref"], meta["draft"], meta["labels"], changed,
+                  custom_contract_bounds=read_custom_contract_bounds(),
+                  heavy_path_regex=heavy_re,
+                  docs_skip_exclude_regex=docs_excl_re,
+              )
+              if req_tier == "skip":
+                  print("::notice::Gate 4c Satisfied (tier=skip — Draft 或非栈底 Stack PR).")
+                  sys.exit(0)
+              fetched_pr_merge = {"done": False}
+              def git_parents_fn(sha):
+                  if git_run("cat-file", "-e", f"{sha}^{{commit}}")[0] != 0 and not fetched_pr_merge["done"]:
+                      fetched_pr_merge["done"] = True
+                      git_run("fetch", "origin", f"+refs/pull/{pr_num}/merge:refs/remotes/origin/pr-merge", "--quiet")
+                  rc_p, out_p = git_run("rev-list", "--parents", "-n", "1", sha)
+                  if rc_p != 0 or not out_p:
+                      return None
+                  parts = out_p.split()
+                  return tuple(parts[1:]) if len(parts) >= 2 else ()
+              def git_is_ancestor_fn(a, b):
+                  return git_run("merge-base", "--is-ancestor", a, b)[0] == 0
+              is_verify_trigger = action in ("opened", "synchronize", "reopened", "ready_for_review")
+              t0 = time.monotonic()
+              poll_budget = 90.0 if is_verify_trigger else 30.0
+              poll_deadline = t0 + poll_budget
+              while True:
+                  state, detail, run_obj = evaluate_gate4c_runs(api_url, repo, pr_num, meta, req_tier, token, git_parents_fn, git_is_ancestor_fn, deadline=poll_deadline)
+                  run_id = str(run_obj["id"]) if isinstance(run_obj, dict) and "id" in run_obj else ""
+                  if state == "Satisfied":
+                      print(f"::notice::Gate 4c Satisfied ({detail}, required={req_tier}, verify_run={run_id or 'n/a'}).")
+                      sys.exit(0)
+                  if state == "Pending":
+                      if is_verify_trigger:
+                          eff_deadline = t0 + 90.0
+                      elif detail == "attested_setup_in_progress" or detail.startswith("awaiting_job_completion:"):
+                          eff_deadline = t0 + 30.0
+                      else:
+                          eff_deadline = t0
+                      rem = eff_deadline - time.monotonic()
+                      if rem > 0.0:
+                          wait_step = min(5.0, rem)
+                          print(f"Gate 4c Pending ({detail}, remaining={int(rem)}s/{int(eff_deadline - t0)}s); polling again in {wait_step:.1f}s...")
+                          time.sleep(wait_step)
+                          if time.monotonic() < eff_deadline:
+                              continue
+                      print(f"::error::Gate 4c failed closed on Pending state (detail={detail}, action={action}, required={req_tier}). Re-sync PR via 'gh pr update-branch' or rerun verify workflow.", file=sys.stderr)
+                      sys.exit(1)
+                  if state == "Insufficient":
+                      rerun_hint = f" Or (only if base SHA unchanged): gh run rerun {run_id} && gh run rerun {gate_run_id}" if (run_id and gate_run_id) else ""
+                      print(f"::error::Gate 4c Insufficient verification ({detail}, required={req_tier}). Run 'gh pr update-branch' (or push an empty commit) to trigger fresh tiered-verify.{rerun_hint}", file=sys.stderr)
+                      sys.exit(1)
+                  print(f"::error::Gate 4c failed closed (state={state}, detail={detail}, verify_run={run_id or 'n/a'}).", file=sys.stderr)
+                  sys.exit(1)
+
+          main()
+          PY
+
       - name: Setup Go 1.25
         uses: actions/setup-go@v5
         with:
           go-version: "1.25"
 
       - name: Gate 5 — Project Build, Lint and Automated Tests
+        if: steps.shas.outputs.run_gate5 == 'true'
         env:
           BASE_SHA: ${{ steps.shas.outputs.base }}
           HEAD_SHA: ${{ steps.shas.outputs.head }}

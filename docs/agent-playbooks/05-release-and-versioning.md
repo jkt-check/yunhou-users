@@ -1,4 +1,4 @@
-# 05 · 瞬态快照封版、四维完备性实机「一图一测」与 `.dmg`/二进制不可变发布 SOP
+# 05 · 瞬态快照封版、四维完备性实机「一图一测」与策略解耦发布 SOP
 
 ## 一、 封版隔离原则：锁 `FREEZE_SHA` 不锁 `main`，发完即焚
 1. **统一基于最新 `origin/<主干>` 拉起外部发版 Worktree**：每次发版必须先 `git fetch origin` 并显式传 `--base origin/<主干>` 拉起 `release/vX.Y.Z` 外部 Worktree（`init-matrix` 首次运行会自动拦截落后于远端主干的过期本地分支）。日常无需锁死 `main`，其他 Worktree 照常合入下一版新功能，物理隔绝未测代码窜入当前安装包（特殊重大版本可传 `--freeze-main` 临时开启 `RELEASE_FREEZE_TAG` 软门禁）。
@@ -10,10 +10,14 @@
 3. **图像像素熵与零报错遥测**：`verify-evidence` 纯标准库校验 PNG 尺寸、压缩信息熵（拦截纯白/纯黑空壳图）、跨功能 SHA-256 去重、时间戳晚于 `record-build`，且 `console_errors / uncaught_exceptions / unexpected_5xx / process_panics` 必须全为 `0`。
 4. **独立无状态多模态裁判终审与 3 轮自愈**：`judge` 自动拉起独立无状态多模态裁判（默认 `self` 同端子进程，可选 `cross` 异构验图）看图核验；发现缺陷则在 `release/vX.Y.Z` 内补回归测试修 Bug、跑通 `local-peer-review.sh r1/r2(/r3)` 封账收敛后重打真包复测（满 3 轮未愈返回码 `42` 熔断）。
 
-## 三、 受控分支感知打标（`trunk-first` vs `adaptive`）与 `.dmg` 挂包转正
+## 三、 受控分支感知打标（`trunk-first` vs `adaptive`）与建单/资产发布方解耦协同
 - **`TAG_POLICY=trunk-first`（配有 `verify-release-ci.*` 等受控主干/维护分支 CI 校验的仓库）**：**严禁对 `release/vX.Y.Z` 直接推 Tag**；常规与预发布一律经 `release-train` PR 先合入主干（或 `release/X.Y` 维护分支）并等待受控分支 `ci.yml` push 全绿后再打 Annotated Tag。
-- **`TAG_POLICY=adaptive`（通用仓库）**：主干未漂移时先合入主干再打标；主干已进下一版新功能时直接对实机泡通的 `release/vX.Y.Z` 打标发纯净包，随后自动提 `release-train` + `skip-release-notes` 回流 PR。
-- **发布协同顺序**：单枚推送 `git push origin refs/tags/vX.Y.Z`；若 `CI_CREATES_RELEASE=true`（远端 Tag 工作流自动建 Release）则盯绿远端工作流与签名部署流并下载 `.dmg` 完成 `REQUIRE_STRICT_CODESIGN=1 verify-dmg` 复验；否则本地 `gh release create --verify-tag --draft --generate-notes --notes-start-tag <NOTES_START_TAG>` 挂齐资产后 `--draft=false` 公开。
+- **`TAG_POLICY=adaptive`（通用仓库）**：主干未漂移时先合入主干再打标；主干已进下一版新功能时直接对实机泡通的 `release/vX.Y.Z` 打标，随后自动提 `release-train` + `skip-release-notes` 回流 PR。
+- **建单与资产发布方严格解耦**：单枚推送 `git push origin refs/tags/vX.Y.Z` 后先运行 `scripts/release-preflight.sh publish-plan vX.Y.Z`，将 `CI_CREATES_RELEASE`（谁创建 Release）与 `ASSET_PUBLISHER`（谁签发并发布二进制资产）分开判断，**未显式配置 `local-explicit` 时一律禁止从本机上传、补传、覆盖资产或从本机转正二进制 Release**：
+  - `external-deploy`：无论 `CI_CREATES_RELEASE` 为 `true` 或 `false`，业务仓只提交源码、验收、双语发布说明和 Tag（允许无附件文案或草稿，严禁上传、补传 `SHA256SUMS.txt`、覆盖、本机转正或把 QA 报告写入公开正文），远端缺包时报告待外部部署方分发；
+  - `ci-workflow`：等待本仓 Tag CI 跑绿并保障预发布标记，严禁本机补传或回退上传本地未签名包；
+  - `source-only`：仅发布无附件文本说明；
+  - `local-explicit`：仅在项目显式授权且产物通过严格商业验签（非 `unsigned_or_adhoc_warning`）、远端无冲突资产时，使用仓库发布说明建 `--draft` 挂包并 `--draft=false` 公开。
 
 ## 四、 Tauri 2 桌面端零抢焦点、免 TCC 权限实机「一图一测」标准底座（`isolated-test` + `tauri-plugin-wdio-webdriver`）
 
@@ -61,5 +65,7 @@
    - **前后端双端遥测归零**：通过 `/session/:id/execute/sync` 读取前端注入的 `console.error` / `uncaught_exceptions` 计数器，同时解析受测实例写入 `isolated-home` 的 Rust 结构化 JSONL `app_log`（统计 `ERROR` 条数）与进程 `stderr` `panic` 计数，如实填入 `matrix.json` 的 `telemetry`。
    - **可选本地鉴权 Trace Proxy + 双 MCP 进阶封装**：大型 Tauri 项目可在随机 `127.0.0.1:0` 端口前置一层白名单 W3C Trace Proxy（校验 `0600` 连接文件中的随机 Token + `timingSafeEqual`，自动记录 `trace.jsonl`），向上挂载受控版 `mcp-tauri-automation`（禁用不受控 `launch_app` 与 `execute_tauri_command`，锁定 `screenshotDir`）与只读日志证据 MCP（`read_backend_log` / `get_trace` / `get_scenario_evidence`），供编码与验图 Agent 直接以结构化 MCP 工具走查取证。
 
-5. **远端独立商业签名仓兼容（Apple `.p12` 私钥零本地落地）**：
-   若团队将 Apple Developer `.p12` 证书与公证凭据隔离存放在独立私有部署仓 CI 的临时 Keychain 中：本地第 3 步先用无私钥纯净生产构建 + `isolated-test` 完成全套四维一图一测；第 6B 步推送 Tag 触发远端签名流水线产出正式通用 `.dmg` 与 `.sha256` 后，将其下载至本地临时目录执行 `shasum -a 256 -c` 与 `REQUIRE_STRICT_CODESIGN=1 scripts/release-preflight.sh verify-dmg vX.Y.Z <signed.dmg>`（双重核验商业签名有效、`Info.plist` 版本一致且无测试插件符号残留），通过后再执行 `gh release edit vX.Y.Z --draft=false` 正式公开。
+5. **远端独立商业签名与部署仓协同（`ASSET_PUBLISHER=external-deploy`，Apple `.p12` 私钥零本地落地）**：
+   若团队将 Apple Developer `.p12` 证书、Apple 公证凭据、系统扩展打包或 Universal 双架构构建隔离在独立部署仓流水线中：
+   - **业务仓边界**：配置 `DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"`（升级时由 `yh-wf.py apply` 自动保留不回退）；本地第 3 步先用无私钥本地构建 + `isolated-test` 完成全套四维实机验收（`verify-dmg` 默认以本地 QA 角色记录到 `LOCAL_QA_SHA256SUMS.txt`，不生成可对外分发的 `SHA256SUMS.txt`）；第 6 步仅提交源码/版本变更、双语发布说明并推送固定版本 Annotated Tag（保留现有实机门禁、预发布标识校验与路径 B 回流流程），对 GitHub Release 附件的写操作严格为 0（禁止上传、补传、覆盖、从本机 `--draft=false` 转正或把 `RELEASE_VERIFICATION.md` 贴入公开正文）。
+   - **独立部署仓边界**：由部署方按业务仓交接的固定版本 Tag 与完整提交 SHA 执行正式签名、Apple 公证与校验清单生成，并将同一份正式安装包与校验文件发布至官网与 GitHub Release。若远端正式资产尚未到位或构建失败，业务仓仅报告待外部分发；正式资产发布后，业务仓可按需下载到本地临时目录执行只读复验 `scripts/release-preflight.sh verify-dmg vX.Y.Z <signed.dmg> --remote-official`（强制严格证书验签 + `Gate R6` 二进制验毒，仅记入本地审计文件 `REMOTE_VERIFIED_SHA256SUMS.txt`，绝不回传覆盖远端 Release 资产）。
